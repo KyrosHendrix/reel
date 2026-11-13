@@ -5,6 +5,13 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { z } from "zod";
 import {
+  readSubtitleAppearance,
+  subtitleAppearanceKey,
+  subtitleAppearanceSchema,
+  subtitleProperties,
+  type SubtitleAppearance,
+} from "@/lib/subtitle-appearance";
+import {
   applyProperty,
   clock,
   mediaFilters,
@@ -19,6 +26,11 @@ import {
 
 export function usePlayer() {
   const [state, setState] = useState(() => playerSchema.parse({}));
+  const [subtitleAppearance, setSubtitleAppearance] = useState(
+    readSubtitleAppearance,
+  );
+  const [engineReady, setEngineReady] = useState(false);
+  const appearanceQueue = useRef(Promise.resolve());
   const current = useRef(state);
   const [message, setMessage] = useState("");
   const messageTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -135,6 +147,18 @@ export function usePlayer() {
       seeking = false;
     };
     return {
+      setSubtitleAppearance: (value: SubtitleAppearance) => {
+        const appearance = subtitleAppearanceSchema.parse(value);
+        setSubtitleAppearance(appearance);
+        try {
+          localStorage.setItem(
+            subtitleAppearanceKey,
+            JSON.stringify(appearance),
+          );
+        } catch {
+          notify("Subtitle appearance could not be saved");
+        }
+      },
       command,
       property,
       openPaths,
@@ -239,6 +263,7 @@ export function usePlayer() {
       if (disposed) return;
       current.current = snapshot;
       setState(snapshot);
+      setEngineReady(true);
       ready = true;
       queued.forEach(handle);
       if (savedVolume !== null && Number.isFinite(Number(savedVolume)))
@@ -259,6 +284,26 @@ export function usePlayer() {
   }, [actions, notify, update]);
 
   useEffect(() => {
+    if (!engineReady) return;
+    let disposed = false;
+    appearanceQueue.current = appearanceQueue.current
+      .then(async () => {
+        for (const [name, value] of Object.entries(
+          subtitleProperties(subtitleAppearance),
+        )) {
+          if (disposed) return;
+          await invoke("mpv", { command: ["set_property", name, value] });
+        }
+      })
+      .catch(() => {
+        if (!disposed) notify("Could not apply subtitle appearance");
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [engineReady, subtitleAppearance, state.path, notify]);
+
+  useEffect(() => {
     const title = state["media-title"];
     document.title = title ? `${title} - Reel` : "Reel";
     void getCurrentWindow()
@@ -266,5 +311,5 @@ export function usePlayer() {
       .catch(() => notify("Could not update the window title"));
   }, [state["media-title"], notify]);
 
-  return { state, actions, message, notify };
+  return { state, actions, subtitleAppearance, message, notify };
 }

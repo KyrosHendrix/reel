@@ -24,6 +24,8 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { IconButton } from "@/components/icon-button";
 import { PlayerControls } from "@/components/player-controls";
 import { PlayerQueue } from "@/components/player-queue";
+import { cn } from "@/lib/utils";
+import { chromeClasses, surfaceVariants } from "@/components/ui/surface";
 import { usePlayer } from "@/hooks/use-player";
 
 const shortcuts = [
@@ -52,7 +54,7 @@ const dropSchema = z.object({
 });
 
 export default function App() {
-  const { state, actions, message, notify } = usePlayer();
+  const { state, actions, subtitleAppearance, message, notify } = usePlayer();
   const [queueOpen, setQueueOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -73,7 +75,7 @@ export default function App() {
       !helpOpen &&
       !menuOpen &&
       !document.querySelector(
-        ".chrome:hover, .chrome:focus-within, [data-slot=slider][data-dragging]",
+        "[data-player-chrome]:hover, [data-player-chrome]:focus-within, [data-slot=slider][data-dragging]",
       ),
   );
   const wake = useCallback((delay = 2200) => {
@@ -297,6 +299,7 @@ export default function App() {
     <TooltipProvider delayDuration={550}>
       <div
         id="app"
+        className="group/player fixed inset-0 data-[chrome=hidden]:cursor-none"
         data-chrome={chrome ? "shown" : "hidden"}
         data-fullscreen={fullscreen || undefined}
         onPointerMove={(event) => {
@@ -311,6 +314,7 @@ export default function App() {
       >
         <div
           id="surface"
+          className="absolute inset-0"
           onPointerDown={(event) => {
             if (event.button === 0)
               press.current = { x: event.clientX, y: event.clientY };
@@ -338,44 +342,96 @@ export default function App() {
           onDoubleClick={() => void toggleFullscreen()}
         />
         {state["idle-active"] ? (
-          <section id="empty">
-            <img className="mark" src="/logo.svg" alt="" draggable={false} />
-            <h1>Drop a file to play</h1>
-            <p>Video, audio, a folder, or paste a link</p>
+          <section
+            id="empty"
+            className="absolute inset-0 flex flex-col items-center justify-center gap-[18px] bg-[#141416] pb-20"
+          >
+            <img
+              className="mb-2 size-[72px]"
+              src="/logo.svg"
+              alt=""
+              draggable={false}
+            />
+            <h1 className="text-[23px] font-semibold tracking-[-0.5px]">
+              Drop a file to play
+            </h1>
+            <p className="text-muted-foreground">
+              Video, audio, a folder, or paste a link
+            </p>
             <Button size="lg" onClick={() => void actions.openFiles()}>
               Open file <Kbd>Ctrl O</Kbd>
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => setHelpOpen(true)}>
+            <Button
+              className="text-muted-foreground"
+              variant="ghost"
+              size="sm"
+              onClick={() => setHelpOpen(true)}
+            >
               Press <Kbd>?</Kbd> for shortcuts
             </Button>
           </section>
         ) : (
           !state["track-list"].some((t) => t.type === "video") && (
-            <section id="audio">
-              <Music2 />
-              <p>{state["media-title"]}</p>
+            <section
+              id="audio"
+              className="absolute inset-0 flex flex-col items-center justify-center gap-[18px] bg-[#141416] pb-20 pointer-events-none"
+            >
+              <Music2 className="size-20 opacity-50" />
+              <p className="max-w-3/4 truncate text-lg">
+                {state["media-title"]}
+              </p>
             </section>
           )
         )}
         {(state.seeking || state["paused-for-cache"]) && (
-          <div id="spinner" role="status" aria-label="Buffering">
-            <LoaderCircle className="animate-spin" />
+          <div
+            id="spinner"
+            className="pointer-events-none absolute inset-0 grid place-items-center"
+            role="status"
+            aria-label="Buffering"
+          >
+            <LoaderCircle className="size-8 animate-spin" />
           </div>
         )}
-        <div id="osd" role="status" aria-live="polite">
+        <div
+          id="osd"
+          className={cn(
+            surfaceVariants({ depth: "small" }),
+            "pointer-events-none absolute top-[65px] left-1/2 -translate-x-1/2 rounded-[10px] px-4 py-2 empty:hidden",
+          )}
+          role="status"
+          aria-live="polite"
+        >
           {message}
         </div>
-        {dropping && <div id="drop">Drop to play</div>}
-        <header id="topbar" className="chrome" data-tauri-drag-region>
-          <span data-tauri-drag-region>{state["media-title"] || "Reel"}</span>
-          <div className="window-controls">
+        {dropping && (
+          <div
+            id="drop"
+            className="pointer-events-none absolute inset-3 z-40 grid place-items-center rounded-[20px] border-2 border-dashed border-white/50 bg-[#141416eb] text-2xl"
+          >
+            Drop to play
+          </div>
+        )}
+        <header
+          id="topbar"
+          className={cn(
+            chromeClasses,
+            "absolute inset-x-0 top-0 flex h-12 items-center justify-between bg-[linear-gradient(#0009,transparent)] pl-[18px]",
+          )}
+          data-player-chrome
+          data-tauri-drag-region
+        >
+          <span className="truncate" data-tauri-drag-region>
+            {state["media-title"] || "Reel"}
+          </span>
+          <div className="flex self-start group-data-[fullscreen]/player:hidden [&_button]:h-[34px] [&_button]:w-[46px] [&_button]:rounded-none">
             <IconButton
               label="Minimize"
               onClick={() =>
                 void windowAction(() => getCurrentWindow().minimize())
               }
             >
-              <Minus />
+              <Minus className="size-3" />
             </IconButton>
             <IconButton
               label="Maximize"
@@ -383,15 +439,16 @@ export default function App() {
                 void windowAction(() => getCurrentWindow().toggleMaximize())
               }
             >
-              <Square />
+              <Square className="size-3" />
             </IconButton>
             <IconButton
               label="Close"
+              className="hover:bg-[#c42b1c] dark:hover:bg-[#c42b1c]"
               onClick={() =>
                 void windowAction(() => getCurrentWindow().close())
               }
             >
-              <X />
+              <X className="size-3" />
             </IconButton>
           </div>
         </header>
@@ -399,6 +456,7 @@ export default function App() {
         <PlayerControls
           state={state}
           actions={actions}
+          subtitleAppearance={subtitleAppearance}
           fullscreen={fullscreen}
           toggleFullscreen={() => void toggleFullscreen()}
           queueOpen={queueOpen}
@@ -414,10 +472,13 @@ export default function App() {
               </DialogDescription>
             </DialogHeader>
             <ScrollArea className="max-h-[65vh] overflow-y-auto">
-              <dl className="shortcuts">
+              <dl>
                 {shortcuts.map(([label, keys]) => (
-                  <div key={label}>
-                    <dt>{label}</dt>
+                  <div
+                    key={label}
+                    className="flex justify-between gap-4 py-[7px]"
+                  >
+                    <dt className="text-muted-foreground">{label}</dt>
                     <dd>
                       <KbdGroup>
                         {keys.map((key) => (

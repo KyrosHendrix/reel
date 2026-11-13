@@ -1,5 +1,8 @@
+import { useEffect, useRef, useState } from "react";
 import { Captions } from "lucide-react";
+import { SubtitleAppearance } from "@/components/subtitle-appearance";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverAnchor } from "@/components/ui/popover";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -16,58 +19,100 @@ import type { usePlayer } from "@/hooks/use-player";
 export function TrackMenu({
   state,
   actions,
+  subtitleAppearance,
   onOpenChange,
-}: Pick<ReturnType<typeof usePlayer>, "state" | "actions"> & {
+}: Pick<
+  ReturnType<typeof usePlayer>,
+  "state" | "actions" | "subtitleAppearance"
+> & {
   onOpenChange: (open: boolean) => void;
 }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const openingAppearance = useRef(false);
+  useEffect(() => {
+    onOpenChange(menuOpen || appearanceOpen);
+  }, [menuOpen, appearanceOpen, onOpenChange]);
   const subs = state["track-list"].filter((t) => t.type === "sub");
   const audio = state["track-list"].filter((t) => t.type === "audio");
   return (
-    <DropdownMenu onOpenChange={onOpenChange}>
-      <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" aria-label="Subtitles and audio">
-          <Captions />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent
-        side="top"
-        align="end"
-        className="max-h-[60vh] overflow-y-auto"
-      >
-        <DropdownMenuLabel>Subtitles</DropdownMenuLabel>
-        <DropdownMenuRadioGroup
-          value={String(subs.find((t) => t.selected)?.id ?? "no")}
-          onValueChange={(id) =>
-            void actions.property("sid", id === "no" ? id : Number(id))
-          }
-        >
-          <DropdownMenuRadioItem value="no">Off</DropdownMenuRadioItem>
-          {subs.map((t) => (
-            <DropdownMenuRadioItem key={t.id} value={String(t.id)}>
-              {trackName(t)}
-            </DropdownMenuRadioItem>
-          ))}
-        </DropdownMenuRadioGroup>
-        <DropdownMenuItem onSelect={() => void actions.openFiles(false, true)}>
-          Add subtitle file…
-        </DropdownMenuItem>
-        {audio.length > 1 && (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuLabel>Audio</DropdownMenuLabel>
-            <DropdownMenuRadioGroup
-              value={String(audio.find((t) => t.selected)?.id ?? "")}
-              onValueChange={(id) => void actions.property("aid", Number(id))}
+    <Popover open={appearanceOpen} onOpenChange={setAppearanceOpen}>
+      <DropdownMenu modal={false} open={menuOpen} onOpenChange={setMenuOpen}>
+        <PopoverAnchor asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              ref={trigger}
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Subtitles and audio"
             >
-              {audio.map((t) => (
-                <DropdownMenuRadioItem key={t.id} value={String(t.id)}>
-                  {trackName(t)}
-                </DropdownMenuRadioItem>
-              ))}
-            </DropdownMenuRadioGroup>
-          </>
-        )}
-      </DropdownMenuContent>
-    </DropdownMenu>
+              <Captions />
+            </Button>
+          </DropdownMenuTrigger>
+        </PopoverAnchor>
+        <DropdownMenuContent
+          side="top"
+          align="end"
+          className="max-h-[60vh] overflow-y-auto"
+          onCloseAutoFocus={(event) => {
+            if (openingAppearance.current) {
+              event.preventDefault();
+              openingAppearance.current = false;
+              setAppearanceOpen(true);
+            }
+          }}
+        >
+          <DropdownMenuLabel>Subtitles</DropdownMenuLabel>
+          <DropdownMenuRadioGroup
+            value={String(subs.find((t) => t.selected)?.id ?? "no")}
+            onValueChange={(id) =>
+              void actions.property("sid", id === "no" ? id : Number(id))
+            }
+          >
+            <DropdownMenuRadioItem value="no">Off</DropdownMenuRadioItem>
+            {subs.map((t) => (
+              <DropdownMenuRadioItem key={t.id} value={String(t.id)}>
+                {trackName(t)}
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+          <DropdownMenuItem
+            onSelect={() => void actions.openFiles(false, true)}
+          >
+            Add subtitle file…
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            onSelect={() => {
+              openingAppearance.current = true;
+              setMenuOpen(false);
+            }}
+          >
+            Appearance…
+          </DropdownMenuItem>
+          {audio.length > 1 && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel>Audio</DropdownMenuLabel>
+              <DropdownMenuRadioGroup
+                value={String(audio.find((t) => t.selected)?.id ?? "")}
+                onValueChange={(id) => void actions.property("aid", Number(id))}
+              >
+                {audio.map((t) => (
+                  <DropdownMenuRadioItem key={t.id} value={String(t.id)}>
+                    {trackName(t)}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <SubtitleAppearance
+        value={subtitleAppearance}
+        onChange={actions.setSubtitleAppearance}
+        onClose={() => trigger.current?.focus()}
+      />
+    </Popover>
   );
 }

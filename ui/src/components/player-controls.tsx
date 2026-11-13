@@ -24,18 +24,24 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { IconButton } from "@/components/icon-button";
 import { TrackMenu } from "@/components/track-menu";
+import { cn } from "@/lib/utils";
+import { chromeClasses, surfaceVariants } from "@/components/ui/surface";
 import { clock, repeats, speeds } from "@/lib/player-state";
 import type { usePlayer } from "@/hooks/use-player";
 
 export function PlayerControls({
   state,
   actions,
+  subtitleAppearance,
   fullscreen,
   toggleFullscreen,
   queueOpen,
   toggleQueue,
   onMenuChange,
-}: Pick<ReturnType<typeof usePlayer>, "state" | "actions"> & {
+}: Pick<
+  ReturnType<typeof usePlayer>,
+  "state" | "actions" | "subtitleAppearance"
+> & {
   fullscreen: boolean;
   toggleFullscreen: () => void;
   queueOpen: boolean;
@@ -57,12 +63,18 @@ export function PlayerControls({
   return (
     <section
       id="controls"
-      className="chrome panel"
+      data-player-chrome
+      className={cn(
+        surfaceVariants(),
+        chromeClasses,
+        "absolute bottom-4 left-1/2 w-[min(640px,calc(100%-32px))] -translate-x-1/2 rounded-2xl px-3 pt-2 pb-1.5 max-[700px]:bottom-2.5 max-[700px]:w-[calc(100%-20px)] max-[700px]:p-2",
+      )}
       aria-label="Playback controls"
     >
-      <div className="controls-row">
-        <div className="control-group volume-group">
+      <div className="flex items-center justify-between gap-3 max-[700px]:gap-1">
+        <div className="flex min-w-0 flex-1 items-center gap-1 max-[700px]:gap-0">
           <IconButton
+            size="icon-sm"
             label={state.mute ? "Unmute" : "Mute"}
             shortcut="M"
             onClick={() => void actions.toggleMute()}
@@ -70,7 +82,7 @@ export function PlayerControls({
             {state.mute || !state.volume ? <VolumeX /> : <Volume2 />}
           </IconButton>
           <Slider
-            className="volume-slider"
+            className="ml-1.5 max-w-20 max-[700px]:max-w-[55px]"
             aria-label="Volume"
             min={0}
             max={100}
@@ -79,9 +91,10 @@ export function PlayerControls({
             onValueChange={([value]) => void actions.setVolume(value)}
           />
         </div>
-        <div className="control-group transport">
+        <div className="flex items-center gap-1 max-[700px]:gap-0">
           <IconButton
-            className="optional"
+            size="icon-sm"
+            className="max-[700px]:hidden"
             label="Previous"
             shortcut="P"
             onClick={() => void actions.previous()}
@@ -89,7 +102,8 @@ export function PlayerControls({
             <SkipBack />
           </IconButton>
           <IconButton
-            className="optional"
+            size="icon-sm"
+            className="max-[700px]:hidden"
             label="Back 10 seconds"
             shortcut="J"
             onClick={() => void actions.seekBy(-10)}
@@ -97,16 +111,22 @@ export function PlayerControls({
             <RotateCcw />
           </IconButton>
           <IconButton
-            className="play-button"
+            size="icon-sm"
+            className="size-10 rounded-full"
             label={state.pause ? "Play" : "Pause"}
             shortcut="Space"
             disabled={state["idle-active"]}
             onClick={() => void actions.togglePause()}
           >
-            {state.pause ? <Play /> : <Pause />}
+            {state.pause ? (
+              <Play className="size-[22px]" />
+            ) : (
+              <Pause className="size-[22px]" />
+            )}
           </IconButton>
           <IconButton
-            className="optional"
+            size="icon-sm"
+            className="max-[700px]:hidden"
             label="Forward 10 seconds"
             shortcut="L"
             onClick={() => void actions.seekBy(10)}
@@ -114,7 +134,8 @@ export function PlayerControls({
             <RotateCw />
           </IconButton>
           <IconButton
-            className="optional"
+            size="icon-sm"
+            className="max-[700px]:hidden"
             label="Next"
             shortcut="N"
             disabled={last && !repeats(state["loop-playlist"])}
@@ -123,10 +144,11 @@ export function PlayerControls({
             <SkipForward />
           </IconButton>
         </div>
-        <div className="control-group end">
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-1 max-[700px]:gap-0 max-[700px]:[&_button]:w-8 max-[700px]:[&_button]:p-0">
           <TrackMenu
             state={state}
             actions={actions}
+            subtitleAppearance={subtitleAppearance}
             onOpenChange={onMenuChange}
           />
           <DropdownMenu onOpenChange={onMenuChange}>
@@ -149,6 +171,7 @@ export function PlayerControls({
             </DropdownMenuContent>
           </DropdownMenu>
           <IconButton
+            size="icon-sm"
             label="Queue"
             shortcut="Q"
             aria-expanded={queueOpen}
@@ -157,6 +180,7 @@ export function PlayerControls({
             <ListVideo />
           </IconButton>
           <IconButton
+            size="icon-sm"
             label={fullscreen ? "Exit full screen" : "Full screen"}
             shortcut="F"
             onClick={toggleFullscreen}
@@ -165,10 +189,12 @@ export function PlayerControls({
           </IconButton>
         </div>
       </div>
-      <div className="controls-row scrub-row">
-        <span className="time">{clock(time)}</span>
+      <div className="mt-0.5 flex items-center justify-between gap-3 max-[700px]:gap-1">
+        <span className="min-w-11 p-0 text-center text-[11px] tracking-[0.02em] text-[#ffffffc7] tabular-nums [@media(prefers-reduced-transparency:reduce),(prefers-contrast:more)]:text-foreground">
+          {clock(time)}
+        </span>
         <div
-          className="seek-wrap"
+          className="relative flex-1 py-2 [&_[data-slot=slider-track]]:bg-[#ffffff1a]"
           onPointerMove={(event) => {
             const rect = event.currentTarget.getBoundingClientRect();
             setHover(
@@ -181,7 +207,7 @@ export function PlayerControls({
           onPointerLeave={() => setHover(null)}
         >
           <Progress
-            className="seek-cache"
+            className="pointer-events-none absolute inset-x-0 top-2 h-1.5 bg-transparent [&_[data-slot=progress-indicator]]:bg-[#ffffff38]"
             aria-label="Buffered"
             value={
               state.duration
@@ -207,12 +233,16 @@ export function PlayerControls({
                 .then(() => setScrub(null));
             }}
           />
-          <div className="chapter-marks" aria-hidden="true">
+          <div
+            className="pointer-events-none absolute inset-x-0 inset-y-2"
+            aria-hidden="true"
+          >
             {state.duration > 0 &&
               state["chapter-list"]
                 .filter((c) => c.time > 0)
                 .map((c, i) => (
                   <i
+                    className="absolute top-0 h-1.5 w-0.5 bg-[#111b]"
                     key={i}
                     style={{ left: `${(c.time / state.duration) * 100}%` }}
                   />
@@ -220,20 +250,27 @@ export function PlayerControls({
           </div>
           {hover !== null && state.duration > 0 && (
             <output
-              className="seek-tip"
+              className={cn(
+                surfaceVariants({ depth: "small" }),
+                "pointer-events-none absolute bottom-7 -translate-x-1/2 rounded-lg px-2.5 py-1.5 text-center whitespace-nowrap tabular-nums",
+              )}
               style={{
                 left: `${Math.max(5, Math.min(95, (hover / state.duration) * 100))}%`,
               }}
             >
               {clock(hover)}
-              {chapter?.title && <span>{chapter.title}</span>}
+              {chapter?.title && (
+                <span className="block max-w-[180px] truncate text-muted-foreground">
+                  {chapter.title}
+                </span>
+              )}
             </output>
           )}
         </div>
         <Button
-          className="time"
+          className="min-w-11 p-0 text-center text-[11px] tracking-[0.02em] text-[#ffffffc7] tabular-nums [@media(prefers-reduced-transparency:reduce),(prefers-contrast:more)]:text-foreground"
           variant="ghost"
-          size="sm"
+          size="xs"
           aria-label="Toggle remaining time"
           onClick={() =>
             setRemaining((value) => {
