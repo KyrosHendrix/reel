@@ -38,6 +38,7 @@
   --muted-foreground: #a3a3aa;
   --accent: #3b3b40;
   --border: #ffffff1a;
+  --glass-fill-default: #18181cce;
 }
 @layer base {
   * {
@@ -78,12 +79,8 @@
   inset: 0;
 }
 .panel {
-  background: #1c1c1fe6;
   border: 1px solid var(--border);
   border-radius: 18px;
-  box-shadow:
-    0 16px 48px #0008,
-    inset 0 1px #ffffff12;
 }
 .chrome {
   transition: opacity 150ms ease-out;
@@ -178,9 +175,14 @@
 #controls {
   position: absolute;
   bottom: 20px;
-  left: 20px;
-  right: 20px;
+  left: 50%;
+  width: min(760px, calc(100% - 40px));
+  transform: translateX(-50%);
   padding: 12px 16px 8px;
+}
+#controls .time {
+  color: #ffffffc7;
+  letter-spacing: 0.02em;
 }
 .controls-row {
   display: flex;
@@ -264,7 +266,6 @@
   transform: translateX(-50%);
   padding: 6px 10px;
   border-radius: 8px;
-  background: var(--popover);
   text-align: center;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -330,7 +331,6 @@
   transform: translateX(-50%);
   padding: 8px 16px;
   border-radius: 10px;
-  background: #262629ed;
   pointer-events: none;
 }
 #osd:empty {
@@ -368,6 +368,90 @@
 .shortcuts dt {
   color: var(--muted-foreground);
 }
+:is(
+  .panel,
+  [data-slot="dropdown-menu-content"],
+  [data-slot="dropdown-menu-sub-content"],
+  [data-slot="tooltip-content"],
+  [data-slot="dialog-content"],
+  .seek-tip,
+  #osd
+) {
+  --muted-foreground: #c4c4cb;
+  background:
+    linear-gradient(160deg, #ffffff24, #ffffff06 48%, #ffffff0c),
+    var(--glass-fill, var(--glass-fill-default));
+  border: 1px solid #ffffff29;
+  border-top-color: #ffffff52;
+  box-shadow:
+    var(--glass-shadow, 0 18px 54px #0006),
+    0 4px 12px #0003,
+    inset 0 1px 0 #ffffff26,
+    inset 0 -1px 0 #0003;
+  color: #fffffff5;
+  font-weight: 500;
+  -webkit-backdrop-filter: blur(var(--glass-blur, 24px)) saturate(160%);
+  backdrop-filter: blur(var(--glass-blur, 24px)) saturate(160%);
+}
+@supports (backdrop-filter: blur(24px)) or (-webkit-backdrop-filter: blur(24px)) {
+  :root {
+    --glass-fill-default: #18181c85;
+  }
+  #queue,
+  [data-slot="dialog-content"] {
+    --glass-fill: #1c1c20b8;
+  }
+  [data-slot="dropdown-menu-content"],
+  [data-slot="dropdown-menu-sub-content"] {
+    --glass-fill: #1c1c20b3;
+  }
+  [data-slot="tooltip-content"],
+  .seek-tip,
+  #osd {
+    --glass-fill: #202024c7;
+  }
+}
+#queue,
+[data-slot="dialog-content"] {
+  --glass-blur: 32px;
+  --glass-shadow: 0 24px 80px #0008;
+}
+[data-slot="dropdown-menu-content"],
+[data-slot="dropdown-menu-sub-content"] {
+  border-radius: 12px;
+}
+[data-slot="tooltip-content"],
+.seek-tip,
+#osd {
+  --glass-blur: 16px;
+  --glass-shadow: 0 8px 24px #0005;
+}
+[data-slot="tooltip-content"] > svg {
+  background: transparent;
+  fill: #2c2c31;
+}
+[data-slot="dialog-overlay"] {
+  background: #0006;
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :is(
+    .panel,
+    [data-slot="dropdown-menu-content"],
+    [data-slot="dropdown-menu-sub-content"],
+    [data-slot="tooltip-content"],
+    [data-slot="dialog-content"],
+    .seek-tip,
+    #osd
+  ) {
+    background: #242428;
+    border-color: #ffffff80;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  #controls .time {
+    color: #f5f5f5;
+  }
+}
 @media (max-width: 700px) {
   .optional {
     display: none;
@@ -382,8 +466,7 @@
     gap: 0;
   }
   #controls {
-    left: 10px;
-    right: 10px;
+    width: calc(100% - 20px);
     bottom: 10px;
     padding: 8px;
   }
