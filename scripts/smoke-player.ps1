@@ -1,0 +1,74 @@
+param(
+    [string]$Executable = "$PSScriptRoot/../src-tauri/target/debug/reel.exe"
+)
+
+$ErrorActionPreference = 'Stop'
+$appProcess = $null
+$pipe = $null
+$writer = $null
+$reader = $null
+$mediaPath = Join-Path ([IO.Path]::GetTempPath()) ("reel-smoke-" + [guid]::NewGuid() + '.wav')
+
+try {
+    $audio = [IO.BinaryWriter]::new([IO.File]::Create($mediaPath))
+    try {
+        $samples = 16000
+        $audio.Write([Text.Encoding]::ASCII.GetBytes('RIFF'))
+        $audio.Write([int](36 + $samples * 2))
+        $audio.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt '))
+        $audio.Write([int]16)
+        $audio.Write([int16]1)
+        $audio.Write([int16]1)
+        $audio.Write([int]8000)
+        $audio.Write([int]16000)
+        $audio.Write([int16]2)
+        $audio.Write([int16]16)
+        $audio.Write([Text.Encoding]::ASCII.GetBytes('data'))
+        $audio.Write([int]($samples * 2))
+        $audio.Write([byte[]]::new($samples * 2))
+    } finally { $audio.Dispose() }
+
+    $resolvedExecutable = (Resolve-Path -LiteralPath $Executable).Path
+    $appProcess = Start-Process -FilePath $resolvedExecutable -ArgumentList ('"' + $mediaPath + '"') -PassThru -WindowStyle Hidden
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', "reel-$($appProcess.Id)", [IO.Pipes.PipeDirection]::InOut)
+    $pipe.Connect(30000)
+    $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false), 1024, $true)
+    $writer.AutoFlush = $true
+    $reader = [IO.StreamReader]::new($pipe, [Text.Encoding]::UTF8, $false, 1024, $true)
+
+    function Read-MpvProperty([string]$Name) {
+        $request = @{ command = @('get_property', $Name); request_id = 1 } | ConvertTo-Json -Compress
+        $writer.WriteLine($request)
+        do {
+            $pending = $reader.ReadLineAsync()
+            if (-not $pending.Wait(5000)) { throw "mpv did not answer $Name" }
+            if ($null -eq $pending.Result) { throw 'mpv closed its control pipe' }
+            $response = $pending.Result | ConvertFrom-Json
+        } while ($response.request_id -ne 1)
+        return $response.data
+    }
+
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    do {
+        $openedPath = Read-MpvProperty 'path'
+        $duration = Read-MpvProperty 'duration'
+        if ($openedPath -eq $mediaPath -and $null -ne $duration) { break }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($openedPath -ne $mediaPath) { throw "The bundled frontend did not open the command-line media file. mpv path: $openedPath" }
+    if ($null -eq $duration -or [Math]::Abs($duration - 2) -gt 0.1) { throw "Unexpected media duration: $duration" }
+    Write-Output 'PASS: bundled React startup -> initial_files -> mpv loadfile; duration = 2 seconds'
+} finally {
+    if ($writer) { $writer.Dispose() }
+    if ($reader) { $reader.Dispose() }
+    if ($pipe) { $pipe.Dispose() }
+    if ($appProcess -and -not $appProcess.HasExited) {
+        $appProcess.Refresh()
+        $null = $appProcess.CloseMainWindow()
+        if (-not $appProcess.WaitForExit(5000)) {
+            Get-CimInstance Win32_Process -Filter "ParentProcessId = $($appProcess.Id)" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            Stop-Process -Id $appProcess.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Remove-Item -LiteralPath $mediaPath -ErrorAction SilentlyContinue
+}
