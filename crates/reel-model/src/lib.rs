@@ -1,0 +1,297 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubtitleAppearance {
+    pub font: String,
+    pub size: f64,
+    pub color: String,
+    pub outline_color: String,
+    pub outline_size: f64,
+    pub position: f64,
+}
+
+impl Default for SubtitleAppearance {
+    fn default() -> Self {
+        Self {
+            font: "Segoe UI Semibold".into(),
+            size: 42.0,
+            color: "#FFFFFF".into(),
+            outline_color: "#000000".into(),
+            outline_size: 2.0,
+            position: 100.0,
+        }
+    }
+}
+
+impl SubtitleAppearance {
+    pub fn valid(&self) -> bool {
+        let colors = ["#FFFFFF", "#FFE066", "#A3E635", "#000000"];
+        ["Segoe UI Semibold", "Arial", "Consolas"].contains(&self.font.as_str())
+            && colors.contains(&self.color.as_str())
+            && colors.contains(&self.outline_color.as_str())
+            && (18.0..=72.0).contains(&self.size)
+            && (0.0..=6.0).contains(&self.outline_size)
+            && (0.0..=100.0).contains(&self.position)
+    }
+
+    pub fn properties(&self) -> [(&'static str, Value); 6] {
+        [
+            ("sub-font", json!(self.font)),
+            ("sub-font-size", json!(self.size)),
+            ("sub-color", json!(self.color)),
+            ("sub-border-color", json!(self.outline_color)),
+            ("sub-border-size", json!(self.outline_size)),
+            ("sub-pos", json!(self.position)),
+        ]
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Preferences {
+    pub volume: f64,
+    pub remaining: bool,
+    pub subtitle_appearance: SubtitleAppearance,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            volume: 100.0,
+            remaining: false,
+            subtitle_appearance: SubtitleAppearance::default(),
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyPreferences {
+    pub volume: Option<String>,
+    pub remaining: Option<String>,
+    pub subtitle_appearance: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Track {
+    pub id: i64,
+    #[serde(rename = "type")]
+    pub track_type: TrackType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackType {
+    Audio,
+    Video,
+    Sub,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Chapter {
+    pub time: f64,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct QueueEntry {
+    pub id: i64,
+    pub filename: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct VideoParams {
+    pub dw: f64,
+    pub dh: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct PlayerState {
+    pub path: Option<String>,
+    pub media_title: String,
+    pub duration: f64,
+    pub time_pos: f64,
+    pub demuxer_cache_time: f64,
+    pub pause: bool,
+    pub idle_active: bool,
+    pub volume: f64,
+    pub mute: bool,
+    pub speed: f64,
+    pub track_list: Vec<Track>,
+    pub chapter_list: Vec<Chapter>,
+    pub playlist: Vec<QueueEntry>,
+    pub loop_file: Value,
+    pub loop_playlist: Value,
+    pub seeking: bool,
+    pub paused_for_cache: bool,
+    pub video_params: Option<VideoParams>,
+}
+
+impl Default for PlayerState {
+    fn default() -> Self {
+        Self {
+            path: None,
+            media_title: String::new(),
+            duration: 0.0,
+            time_pos: 0.0,
+            demuxer_cache_time: 0.0,
+            pause: true,
+            idle_active: true,
+            volume: 100.0,
+            mute: false,
+            speed: 1.0,
+            track_list: vec![],
+            chapter_list: vec![],
+            playlist: vec![],
+            loop_file: json!("no"),
+            loop_playlist: json!("no"),
+            seeking: false,
+            paused_for_cache: false,
+            video_params: None,
+        }
+    }
+}
+
+impl PlayerState {
+    pub fn apply(&mut self, name: &str, value: Value) {
+        let defaults = Self::default();
+        macro_rules! set {
+            ($field:ident) => {
+                self.$field = serde_json::from_value(value).unwrap_or(defaults.$field)
+            };
+        }
+        match name {
+            "path" => set!(path),
+            "media-title" => set!(media_title),
+            "duration" => self.duration = value.as_f64().filter(|v| *v >= 0.0).unwrap_or(0.0),
+            "time-pos" => self.time_pos = value.as_f64().filter(|v| *v >= 0.0).unwrap_or(0.0),
+            "demuxer-cache-time" => {
+                self.demuxer_cache_time = value.as_f64().filter(|v| *v >= 0.0).unwrap_or(0.0)
+            }
+            "pause" => set!(pause),
+            "idle-active" => set!(idle_active),
+            "volume" => set!(volume),
+            "mute" => set!(mute),
+            "speed" => self.speed = value.as_f64().filter(|v| *v > 0.0).unwrap_or(1.0),
+            "track-list" => set!(track_list),
+            "chapter-list" => set!(chapter_list),
+            "playlist" => set!(playlist),
+            "seeking" => set!(seeking),
+            "paused-for-cache" => set!(paused_for_cache),
+            "loop-file" | "loop-playlist" => {
+                let value = if value.is_string() || value.is_boolean() || value.is_number() {
+                    value
+                } else {
+                    json!("no")
+                };
+                if name == "loop-file" {
+                    self.loop_file = value
+                } else {
+                    self.loop_playlist = value
+                }
+            }
+            "video-params" => {
+                self.video_params = serde_json::from_value::<VideoParams>(value)
+                    .ok()
+                    .filter(|p| p.dw > 0.0 && p.dh > 0.0)
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct View {
+    pub revision: u64,
+    pub state: PlayerState,
+    pub preferences: Preferences,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    OpenFiles {
+        append: bool,
+        subtitles: bool,
+    },
+    OpenPaths {
+        paths: Vec<String>,
+        append: bool,
+    },
+    TogglePause,
+    SeekBy {
+        delta: f64,
+    },
+    Seek {
+        fraction: f64,
+        exact: bool,
+    },
+    Jump {
+        fraction: f64,
+    },
+    SetVolume {
+        value: f64,
+    },
+    ChangeVolume {
+        delta: f64,
+    },
+    SetSpeed {
+        value: f64,
+    },
+    StepSpeed {
+        direction: i32,
+    },
+    ToggleMute,
+    Previous,
+    Next,
+    CycleRepeat,
+    CycleTrack {
+        track_type: TrackType,
+    },
+    SelectTrack {
+        track_type: TrackType,
+        id: Option<i64>,
+    },
+    SelectQueue {
+        index: usize,
+    },
+    RemoveQueue {
+        index: usize,
+    },
+    FrameStep {
+        backwards: bool,
+    },
+    ShiftSubtitles {
+        delta: f64,
+    },
+    Screenshot,
+    SetSubtitleAppearance {
+        value: SubtitleAppearance,
+    },
+    SetSubtitleMargin {
+        value: f64,
+    },
+    ToggleRemaining,
+}
+
+pub fn repeats(value: &Value) -> bool {
+    match value {
+        Value::String(v) => !v.is_empty() && v != "no",
+        Value::Bool(v) => *v,
+        Value::Number(v) => v.as_f64().is_some_and(|v| v != 0.0),
+        _ => false,
+    }
+}

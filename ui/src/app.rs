@@ -1,0 +1,994 @@
+use crate::{
+    bridge::{self, track_name},
+    widgets::{Icon, IconButton, Slider},
+};
+use futures_channel::mpsc::{unbounded, UnboundedSender};
+use futures_util::StreamExt;
+use gloo::{
+    events::{EventListener, EventListenerOptions},
+    timers::callback::{Interval, Timeout},
+};
+use reel_model::{Action, SubtitleAppearance, TrackType, View};
+use reel_ui::{
+    accept_revision, clock, file_name, pasted_path, repeat_label, replaces_preview, shortcut,
+    Shortcut,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{
+    ClipboardEvent, Element, HtmlDialogElement, HtmlElement, KeyboardEvent, PointerEvent,
+    WheelEvent,
+};
+use yew::prelude::*;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Panel {
+    Tracks,
+    Speed,
+    Appearance,
+}
+
+#[derive(Deserialize)]
+struct DropPayload {
+    paths: Vec<String>,
+    position: Position,
+}
+#[derive(Deserialize)]
+struct Position {
+    x: f64,
+}
+
+pub enum Msg {
+    Snapshot(View),
+    Connected(Vec<bridge::Subscription>, View),
+    Notice(String),
+    ClearNotice,
+    Action(Action),
+    Completed(u64, Result<View, String>),
+    Key(KeyboardEvent),
+    Paste(ClipboardEvent),
+    Wheel(WheelEvent),
+    Wake,
+    Tick,
+    Drop(bool),
+    Files(Vec<String>, f64),
+    Queue,
+    Panel(Panel),
+    ClosePanel,
+    FontMenu,
+    Help(bool),
+    Fullscreen,
+    Pin,
+    Window(&'static str),
+    WindowState(bool, bool),
+    Fit(String),
+    Scrub(f64, bool),
+    Hover(Option<f64>),
+    SurfaceDown(PointerEvent),
+    SurfaceMove(PointerEvent),
+    SurfaceClick,
+    SurfaceCancel,
+}
+
+pub struct App {
+    view: View,
+    revision: Option<u64>,
+    actions: UnboundedSender<(u64, Action)>,
+    sequence: u64,
+    appearance: Option<(u64, SubtitleAppearance)>,
+    subscriptions: Vec<bridge::Subscription>,
+    _listeners: Vec<EventListener>,
+    _tick: Interval,
+    notice_timer: Option<Timeout>,
+    message: String,
+    queue: bool,
+    panel: Option<Panel>,
+    font_menu: bool,
+    help: bool,
+    help_ref: NodeRef,
+    focus_after_render: Option<String>,
+    fullscreen: bool,
+    pinned: bool,
+    dropping: bool,
+    chrome: bool,
+    last_wake: f64,
+    press: Option<(i32, i32)>,
+    scrub: Option<f64>,
+    scrub_request: Option<u64>,
+    hover: Option<f64>,
+    fitted: Option<String>,
+    margin: f64,
+}
+
+fn document() -> web_sys::Document {
+    gloo::utils::document()
+}
+fn window() -> web_sys::Window {
+    gloo::utils::window()
+}
+fn target_element(event: &web_sys::Event) -> Option<Element> {
+    event.target().and_then(|t| t.dyn_into().ok())
+}
+fn within(element: Option<&Element>, selector: &str) -> bool {
+    element.is_some_and(|e| e.closest(selector).ok().flatten().is_some())
+}
+fn now() -> f64 {
+    js_sys::Date::now()
+}
+
+impl App {
+    fn send(&mut self, ctx: &Context<Self>, action: Action) -> u64 {
+        self.sequence += 1;
+        if let Action::SetSubtitleAppearance { value } = &action {
+            self.appearance = Some((self.sequence, value.clone()));
+        }
+        if self
+            .actions
+            .unbounded_send((self.sequence, action))
+            .is_err()
+        {
+            ctx.link()
+                .send_message(Msg::Notice("The playback connection stopped".into()));
+        }
+        self.sequence
+    }
+
+    fn apply(&mut self, ctx: &Context<Self>, view: View) {
+        if !accept_revision(self.revision, view.revision) {
+            return;
+        }
+        let title_changed = self.view.state.media_title != view.state.media_title;
+        self.revision = Some(view.revision);
+        self.view = view;
+        if self.view.state.idle_active {
+            self.fitted = None;
+        }
+        if self.view.state.pause || self.view.state.idle_active {
+            self.wake();
+        }
+        if title_changed {
+            let title = if self.view.state.media_title.is_empty() {
+                "Reel".into()
+            } else {
+                format!("{} - Reel", self.view.state.media_title)
+            };
+            document().set_title(&title);
+            Self::window_request(ctx, "setTitle", json!([title]));
+        }
+        if !self.fullscreen {
+            if let (Some(path), Some(params)) =
+                (&self.view.state.path, &self.view.state.video_params)
+            {
+                if self.fitted.as_ref() != Some(path) {
+                    self.fitted = Some(path.clone());
+                    let path = path.clone();
+                    let aspect = params.dw / params.dh;
+                    let link = ctx.link().clone();
+                    spawn_local(async move {
+                        let result = async {
+                            if bridge::window::<bool>("isMaximized", json!([])).await? {
+                                return Ok(());
+                            }
+                            let screen = window()
+                                .screen()
+                                .map_err(|_| "Could not read monitor size".to_string())?;
+                            let max_width = f64::from(screen.avail_width().unwrap_or(1920)) * 0.92;
+                            let max_height =
+                                f64::from(screen.avail_height().unwrap_or(1080)) * 0.92;
+                            let mut width = window()
+                                .inner_width()
+                                .ok()
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(1120.0)
+                                .max(640.0)
+                                .min(max_width);
+                            let mut height = width / aspect;
+                            if height > max_height {
+                                height = max_height;
+                                width = height * aspect;
+                            }
+                            bridge::window::<()>(
+                                "setSize",
+                                json!([{ "width": width.round(), "height": height.round() }]),
+                            )
+                            .await
+                        }
+                        .await;
+                        if let Err(error) = result {
+                            link.send_message(Msg::Notice(format!(
+                                "Could not fit the window: {error}"
+                            )));
+                        }
+                        link.send_message(Msg::Fit(path));
+                    });
+                }
+            }
+        }
+    }
+
+    fn wake(&mut self) {
+        self.chrome = true;
+        self.last_wake = now();
+    }
+
+    fn window_request(ctx: &Context<Self>, method: &'static str, args: Value) {
+        let link = ctx.link().clone();
+        spawn_local(async move {
+            if let Err(error) = bridge::window::<()>(method, args).await {
+                link.send_message(Msg::Notice(format!(
+                    "Could not update the player window: {error}"
+                )));
+            }
+        });
+    }
+
+    fn window_toggle(ctx: &Context<Self>, pin: bool) {
+        let link = ctx.link().clone();
+        spawn_local(async move {
+            let result = async {
+                let method = if pin { "isAlwaysOnTop" } else { "isFullscreen" };
+                let value = !bridge::window::<bool>(method, json!([])).await?;
+                bridge::window::<()>(
+                    if pin {
+                        "setAlwaysOnTop"
+                    } else {
+                        "setFullscreen"
+                    },
+                    json!([value]),
+                )
+                .await?;
+                Ok::<_, String>(value)
+            }
+            .await;
+            match result {
+                Ok(value) => link.send_message(Msg::WindowState(pin, value)),
+                Err(error) => link.send_message(Msg::Notice(format!(
+                    "Could not update the player window: {error}"
+                ))),
+            }
+        });
+    }
+
+    fn set_panel(&mut self, panel: Option<Panel>) {
+        let previous = self.panel;
+        self.panel = panel;
+        self.font_menu = false;
+        self.wake();
+        self.focus_after_render = Some(
+            match panel {
+                Some(Panel::Tracks | Panel::Speed) => "#menu button",
+                Some(Panel::Appearance) => "#appearance button",
+                None if previous == Some(Panel::Speed) => "button[aria-label='Playback speed']",
+                None => "button[aria-label='Subtitles and audio']",
+            }
+            .into(),
+        );
+    }
+
+    fn appearance_value(&self) -> &SubtitleAppearance {
+        self.appearance
+            .as_ref()
+            .map(|(_, value)| value)
+            .unwrap_or(&self.view.preferences.subtitle_appearance)
+    }
+
+    fn key(&mut self, ctx: &Context<Self>, event: KeyboardEvent) {
+        if event.alt_key() || event.meta_key() || event.default_prevented() {
+            return;
+        }
+        let key = event.key();
+        if key == "Tab" {
+            self.wake();
+            return;
+        }
+        if key == "Escape" {
+            if self.font_menu {
+                self.font_menu = false;
+                self.focus_after_render = Some("#font-trigger".into());
+            } else if self.panel.is_some() {
+                self.set_panel(None);
+            } else if self.help {
+                ctx.link().send_message(Msg::Help(false));
+            } else if self.fullscreen {
+                ctx.link().send_message(Msg::Fullscreen);
+            }
+            event.prevent_default();
+            return;
+        }
+        let target = target_element(&event);
+        if within(target.as_ref(), "[role=menu]")
+            && ["ArrowDown", "ArrowUp", "Home", "End"].contains(&key.as_str())
+        {
+            if let Some(menu) = target
+                .as_ref()
+                .and_then(|t| t.closest("[role=menu]").ok().flatten())
+            {
+                if let Ok(nodes) = menu.query_selector_all("button:not(:disabled)") {
+                    let buttons: Vec<HtmlElement> = (0..nodes.length())
+                        .filter_map(|i| nodes.item(i)?.dyn_into().ok())
+                        .collect();
+                    if !buttons.is_empty() {
+                        let active = document().active_element();
+                        let index = buttons
+                            .iter()
+                            .position(|b| active.as_ref() == Some(b.as_ref()))
+                            .unwrap_or(0);
+                        let next = match key.as_str() {
+                            "Home" => 0,
+                            "End" => buttons.len() - 1,
+                            "ArrowUp" => (index + buttons.len() - 1) % buttons.len(),
+                            _ => (index + 1) % buttons.len(),
+                        };
+                        let _ = buttons[next].focus();
+                    }
+                }
+            }
+            event.prevent_default();
+            return;
+        }
+        if self.help
+            || self.panel.is_some()
+            || within(
+                target.as_ref(),
+                "input, textarea, select, [contenteditable=true], [role=dialog]",
+            )
+        {
+            return;
+        }
+        if (key == " " || key == "Enter") && within(target.as_ref(), "button") {
+            return;
+        }
+        if let Some(action) = shortcut(&key, event.ctrl_key()) {
+            event.prevent_default();
+            self.wake();
+            match action {
+                Shortcut::Player(action) => {
+                    self.send(ctx, action);
+                }
+                Shortcut::Fullscreen => ctx.link().send_message(Msg::Fullscreen),
+                Shortcut::Queue => self.queue = !self.queue,
+                Shortcut::Pin => ctx.link().send_message(Msg::Pin),
+                Shortcut::Help => ctx.link().send_message(Msg::Help(true)),
+            }
+        }
+    }
+
+    fn action(&self, ctx: &Context<Self>, action: Action) -> Callback<MouseEvent> {
+        ctx.link().callback(move |_| Msg::Action(action.clone()))
+    }
+
+    fn choose(&self, ctx: &Context<Self>, action: Action) -> Callback<MouseEvent> {
+        let link = ctx.link().clone();
+        Callback::from(move |_| {
+            link.send_message(Msg::Action(action.clone()));
+            link.send_message(Msg::ClosePanel);
+        })
+    }
+}
+
+impl Component for App {
+    type Message = Msg;
+    type Properties = ();
+
+    fn create(ctx: &Context<Self>) -> Self {
+        let (actions, mut queue) = unbounded::<(u64, Action)>();
+        let link = ctx.link().clone();
+        spawn_local(async move {
+            let mut pending = None;
+            while let Some((mut id, mut action)) = match pending.take() {
+                Some(value) => Some(value),
+                None => queue.next().await,
+            } {
+                while let Ok((next_id, next_action)) = queue.try_recv() {
+                    if replaces_preview(&action, &next_action) {
+                        id = next_id;
+                        action = next_action;
+                    } else {
+                        pending = Some((next_id, next_action));
+                        break;
+                    }
+                }
+                let result = bridge::action(&action).await;
+                link.send_message(Msg::Completed(id, result));
+            }
+        });
+        let link = ctx.link().clone();
+        spawn_local(async move {
+            let result = async {
+                let mut subscriptions = vec![];
+                subscriptions
+                    .push(bridge::subscribe("player-state", link.callback(Msg::Snapshot)).await?);
+                subscriptions
+                    .push(bridge::subscribe("player-notice", link.callback(Msg::Notice)).await?);
+                subscriptions.push(
+                    bridge::subscribe::<Value>(
+                        "tauri://drag-enter",
+                        link.callback(|_| Msg::Drop(true)),
+                    )
+                    .await?,
+                );
+                subscriptions.push(
+                    bridge::subscribe::<Value>(
+                        "tauri://drag-leave",
+                        link.callback(|_| Msg::Drop(false)),
+                    )
+                    .await?,
+                );
+                subscriptions.push(
+                    bridge::subscribe::<DropPayload>(
+                        "tauri://drag-drop",
+                        link.callback(|p: DropPayload| Msg::Files(p.paths, p.position.x)),
+                    )
+                    .await?,
+                );
+                let view = bridge::snapshot().await?;
+                Ok::<_, String>((subscriptions, view))
+            }
+            .await;
+            match result {
+                Ok((subscriptions, view)) => link.send_message(Msg::Connected(subscriptions, view)),
+                Err(error) => link.send_message(Msg::Notice(format!(
+                    "Could not connect to the playback engine: {error}"
+                ))),
+            }
+        });
+        let mut listeners = vec![];
+        let doc = document();
+        let link = ctx.link().clone();
+        listeners.push(EventListener::new_with_options(
+            &doc,
+            "keydown",
+            EventListenerOptions::enable_prevent_default(),
+            move |e| {
+                if let Some(e) = e.dyn_ref::<KeyboardEvent>() {
+                    link.send_message(Msg::Key(e.clone()));
+                }
+            },
+        ));
+        let link = ctx.link().clone();
+        listeners.push(EventListener::new(&doc, "paste", move |e| {
+            if let Some(e) = e.dyn_ref::<ClipboardEvent>() {
+                link.send_message(Msg::Paste(e.clone()));
+            }
+        }));
+        let link = ctx.link().clone();
+        listeners.push(EventListener::new(&doc, "wheel", move |e| {
+            if let Some(e) = e.dyn_ref::<WheelEvent>() {
+                link.send_message(Msg::Wheel(e.clone()));
+            }
+        }));
+        listeners.push(EventListener::new_with_options(
+            &doc,
+            "contextmenu",
+            EventListenerOptions::enable_prevent_default(),
+            |e| e.prevent_default(),
+        ));
+        let link = ctx.link().clone();
+        let tick = Interval::new(250, move || link.send_message(Msg::Tick));
+        Self {
+            view: View::default(),
+            revision: None,
+            actions,
+            sequence: 0,
+            appearance: None,
+            subscriptions: vec![],
+            _listeners: listeners,
+            _tick: tick,
+            notice_timer: None,
+            message: String::new(),
+            queue: false,
+            panel: None,
+            font_menu: false,
+            help: false,
+            help_ref: NodeRef::default(),
+            focus_after_render: None,
+            fullscreen: false,
+            pinned: false,
+            dropping: false,
+            chrome: true,
+            last_wake: now(),
+            press: None,
+            scrub: None,
+            scrub_request: None,
+            hover: None,
+            fitted: None,
+            margin: -1.0,
+        }
+    }
+
+    fn update(&mut self, ctx: &Context<Self>, message: Msg) -> bool {
+        match message {
+            Msg::Snapshot(view) => self.apply(ctx, view),
+            Msg::Connected(subscriptions, view) => {
+                self.subscriptions = subscriptions;
+                self.apply(ctx, view);
+            }
+            Msg::Notice(message) => {
+                self.message = message;
+                let link = ctx.link().clone();
+                self.notice_timer = Some(Timeout::new(1800, move || {
+                    link.send_message(Msg::ClearNotice)
+                }));
+            }
+            Msg::ClearNotice => self.message.clear(),
+            Msg::Action(action) => {
+                self.send(ctx, action);
+            }
+            Msg::Completed(id, result) => {
+                match result {
+                    Ok(view) => self.apply(ctx, view),
+                    Err(error) => ctx
+                        .link()
+                        .send_message(Msg::Notice(format!("Playback command failed: {error}"))),
+                }
+                if self
+                    .appearance
+                    .as_ref()
+                    .is_some_and(|(draft_id, _)| *draft_id == id)
+                {
+                    self.appearance = None;
+                }
+                if self.scrub_request == Some(id) {
+                    self.scrub = None;
+                    self.scrub_request = None;
+                }
+            }
+            Msg::Key(event) => self.key(ctx, event),
+            Msg::Paste(event) => {
+                if !within(
+                    target_element(&event).as_ref(),
+                    "input, textarea, [contenteditable=true]",
+                ) {
+                    if let Some(path) = event
+                        .clipboard_data()
+                        .and_then(|d| d.get_data("text").ok())
+                        .and_then(|s| pasted_path(&s))
+                    {
+                        self.send(
+                            ctx,
+                            Action::OpenPaths {
+                                paths: vec![path],
+                                append: false,
+                            },
+                        );
+                    }
+                }
+            }
+            Msg::Wheel(event) => {
+                if !within(
+                    target_element(&event).as_ref(),
+                    "[role=menu], #queue, [role=dialog]",
+                ) {
+                    self.send(
+                        ctx,
+                        Action::ChangeVolume {
+                            delta: if event.delta_y() < 0.0 { 5.0 } else { -5.0 },
+                        },
+                    );
+                }
+            }
+            Msg::Wake => self.wake(),
+            Msg::Tick => {
+                if self.chrome
+                    && !self.view.state.pause
+                    && !self.view.state.idle_active
+                    && !self.help
+                    && self.panel.is_none()
+                    && self.scrub.is_none()
+                    && now() - self.last_wake >= 2200.0
+                    && document()
+                        .query_selector(
+                            "[data-player-chrome]:hover, [data-player-chrome]:focus-within",
+                        )
+                        .ok()
+                        .flatten()
+                        .is_none()
+                {
+                    self.chrome = false;
+                } else {
+                    return false;
+                }
+            }
+            Msg::Drop(value) => self.dropping = value,
+            Msg::Files(paths, x) => {
+                self.dropping = false;
+                let append = self.queue
+                    && document().get_element_by_id("queue").is_some_and(|e| {
+                        x / window().device_pixel_ratio() >= e.get_bounding_client_rect().left()
+                    });
+                self.send(ctx, Action::OpenPaths { paths, append });
+            }
+            Msg::Queue => {
+                self.queue = !self.queue;
+                self.wake();
+            }
+            Msg::Panel(panel) => self.set_panel(if self.panel == Some(panel) {
+                None
+            } else {
+                Some(panel)
+            }),
+            Msg::ClosePanel => self.set_panel(None),
+            Msg::FontMenu => {
+                self.font_menu = !self.font_menu;
+                self.focus_after_render = Some(
+                    if self.font_menu {
+                        "#font-menu button"
+                    } else {
+                        "#font-trigger"
+                    }
+                    .into(),
+                );
+            }
+            Msg::Help(value) => {
+                self.help = value;
+                self.wake();
+                if !value {
+                    if let Some(dialog) = self.help_ref.cast::<HtmlDialogElement>() {
+                        dialog.close();
+                    }
+                }
+            }
+            Msg::Fullscreen => Self::window_toggle(ctx, false),
+            Msg::Pin => Self::window_toggle(ctx, true),
+            Msg::Window(method) => Self::window_request(ctx, method, json!([])),
+            Msg::WindowState(pin, value) => {
+                if pin {
+                    self.pinned = value;
+                    ctx.link().send_message(Msg::Notice(
+                        if value { "Pinned on top" } else { "Unpinned" }.into(),
+                    ));
+                } else {
+                    self.fullscreen = value;
+                }
+                self.wake();
+            }
+            Msg::Fit(path) => {
+                if self.view.state.path.as_ref() != Some(&path) {
+                    self.fitted = None;
+                }
+            }
+            Msg::Scrub(value, exact) => {
+                if self.view.state.duration > 0.0 {
+                    self.scrub = Some(value);
+                    let id = self.send(
+                        ctx,
+                        Action::Seek {
+                            fraction: value / self.view.state.duration,
+                            exact,
+                        },
+                    );
+                    if exact {
+                        self.scrub_request = Some(id);
+                    }
+                }
+            }
+            Msg::Hover(value) => self.hover = value,
+            Msg::SurfaceDown(event) => {
+                if event.button() == 0 {
+                    self.press = Some((event.client_x(), event.client_y()));
+                }
+            }
+            Msg::SurfaceMove(event) => {
+                self.wake();
+                if !self.fullscreen
+                    && self.press.is_some_and(|(x, y)| {
+                        f64::from(event.client_x() - x).hypot(f64::from(event.client_y() - y)) > 6.0
+                    })
+                {
+                    self.press = None;
+                    Self::window_request(ctx, "startDragging", json!([]));
+                }
+            }
+            Msg::SurfaceClick => {
+                if self.press.take().is_some() {
+                    self.send(ctx, Action::TogglePause);
+                }
+            }
+            Msg::SurfaceCancel => self.press = None,
+        }
+        true
+    }
+
+    fn rendered(&mut self, ctx: &Context<Self>, _first: bool) {
+        if self.help {
+            if let Some(dialog) = self.help_ref.cast::<HtmlDialogElement>() {
+                if !dialog.open() {
+                    let _ = dialog.show_modal();
+                }
+            }
+        }
+        if let Some(selector) = self.focus_after_render.take() {
+            if let Some(element) = document()
+                .query_selector(&selector)
+                .ok()
+                .flatten()
+                .and_then(|e| e.dyn_into::<HtmlElement>().ok())
+            {
+                let _ = element.focus();
+            }
+        }
+        let subtitles = self
+            .view
+            .state
+            .track_list
+            .iter()
+            .any(|t| t.track_type == TrackType::Sub && t.selected == Some(true));
+        let margin = if self.chrome && subtitles {
+            let height = document()
+                .get_element_by_id("controls")
+                .and_then(|e| e.dyn_into::<HtmlElement>().ok())
+                .map(|e| e.offset_height())
+                .unwrap_or(100);
+            let viewport = window()
+                .inner_height()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(660.0)
+                .max(1.0);
+            ((f64::from(height) + 40.0) / viewport * 720.0).round()
+        } else {
+            36.0
+        };
+        if self.margin != margin {
+            self.margin = margin;
+            self.send(ctx, Action::SetSubtitleMargin { value: margin });
+        }
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Html {
+        let state = &self.view.state;
+        let dismiss = ctx.link().batch_callback(|event: PointerEvent| {
+            (!within(
+                target_element(&event).as_ref(),
+                "#menu, #appearance, [data-menu-trigger]",
+            ))
+            .then_some(Msg::ClosePanel)
+        });
+        html! {
+            <div id="app" data-chrome={if self.chrome { "shown" } else { "hidden" }} data-fullscreen={self.fullscreen.to_string()}
+                onpointermove={ctx.link().callback(|_| Msg::Wake)} onpointerdown={if self.panel.is_some() { dismiss } else { ctx.link().callback(|_| Msg::Wake) }}>
+                <div id="surface" onpointerdown={ctx.link().callback(Msg::SurfaceDown)} onpointermove={ctx.link().callback(Msg::SurfaceMove)}
+                    onpointercancel={ctx.link().callback(|_| Msg::SurfaceCancel)} onclick={ctx.link().callback(|_| Msg::SurfaceClick)}
+                    ondblclick={ctx.link().callback(|_| Msg::Fullscreen)}/>
+                if state.idle_active {
+                    <section id="empty">
+                        <img src="logo.svg" alt="" draggable="false"/>
+                        <h1>{"Drop a file to play"}</h1>
+                        <p class="muted">{"Video, audio, a folder, or paste a link"}</p>
+                        <button class="primary" onclick={self.action(ctx, Action::OpenFiles { append: false, subtitles: false })}>{"Open file "}<kbd>{"Ctrl O"}</kbd></button>
+                        <button class="muted" onclick={ctx.link().callback(|_| Msg::Help(true))}>{"Press "}<kbd>{"?"}</kbd>{" for shortcuts"}</button>
+                    </section>
+                } else if !state.track_list.iter().any(|t| t.track_type == TrackType::Video) {
+                    <section id="audio"><Icon name="music"/><p>{&state.media_title}</p></section>
+                }
+                if state.seeking || state.paused_for_cache { <div id="spinner" role="status" aria-label="Buffering"><span/></div> }
+                <div id="osd" class="glass" role="status" aria-live="polite">{&self.message}</div>
+                if self.dropping { <div id="drop">{"Drop to play"}</div> }
+                <header id="topbar" data-player-chrome="" data-tauri-drag-region="">
+                    <span data-tauri-drag-region="">{if state.media_title.is_empty() { "Reel" } else { &state.media_title }}</span>
+                    <div class="window-buttons">
+                        <IconButton label="Minimize" icon="minus" onclick={ctx.link().callback(|_| Msg::Window("minimize"))}/>
+                        <IconButton label="Maximize" icon="square" onclick={ctx.link().callback(|_| Msg::Window("toggleMaximize"))}/>
+                        <IconButton label="Close" icon="x" onclick={ctx.link().callback(|_| Msg::Window("close"))}/>
+                    </div>
+                </header>
+                if self.queue { {self.queue_view(ctx)} }
+                {self.controls_view(ctx)}
+                if let Some(panel) = self.panel {
+                    if panel == Panel::Appearance { {self.appearance_view(ctx)} } else { {self.menu_view(ctx, panel)} }
+                }
+                {self.help_view(ctx)}
+            </div>
+        }
+    }
+}
+
+impl App {
+    fn controls_view(&self, ctx: &Context<Self>) -> Html {
+        let state = &self.view.state;
+        let time = self.scrub.unwrap_or(state.time_pos);
+        let duration = state.duration;
+        let last = state
+            .playlist
+            .iter()
+            .position(|e| e.current == Some(true))
+            .is_some_and(|i| i + 1 >= state.playlist.len());
+        let hover = ctx.link().callback(move |event: PointerEvent| {
+            let rect = document()
+                .get_element_by_id("seek-area")
+                .unwrap()
+                .get_bounding_client_rect();
+            Msg::Hover(Some(
+                ((f64::from(event.client_x()) - rect.left()) / rect.width()).clamp(0.0, 1.0)
+                    * duration,
+            ))
+        });
+        html! {
+            <section id="controls" class="glass" data-player-chrome="" aria-label="Playback controls">
+                <div class="control-row">
+                    <div class="volume-controls">
+                        <IconButton label={if state.mute { "Unmute" } else { "Mute" }} icon={if state.mute || state.volume == 0.0 { "mute" } else { "volume" }} onclick={self.action(ctx, Action::ToggleMute)}/>
+                        <Slider label="Volume" value={if state.mute { 0.0 } else { state.volume.min(100.0) }} max={100.0} oninput={ctx.link().callback(|value| Msg::Action(Action::SetVolume { value }))}/>
+                    </div>
+                    <div class="transport-controls">
+                        <IconButton class="wide-only" label="Previous" icon="previous" onclick={self.action(ctx, Action::Previous)}/>
+                        <IconButton class="wide-only" label="Back 10 seconds" icon="back" onclick={self.action(ctx, Action::SeekBy { delta: -10.0 })}/>
+                        <IconButton class="play" label={if state.pause { "Play" } else { "Pause" }} icon={if state.pause { "play" } else { "pause" }} disabled={state.idle_active} onclick={self.action(ctx, Action::TogglePause)}/>
+                        <IconButton class="wide-only" label="Forward 10 seconds" icon="forward" onclick={self.action(ctx, Action::SeekBy { delta: 10.0 })}/>
+                        <IconButton class="wide-only" label="Next" icon="next" disabled={last && !reel_model::repeats(&state.loop_playlist)} onclick={self.action(ctx, Action::Next)}/>
+                    </div>
+                    <div class="right-controls">
+                        <button class="icon-button" data-menu-trigger="" aria-label="Subtitles and audio" title="Subtitles and audio" aria-expanded={(self.panel == Some(Panel::Tracks) || self.panel == Some(Panel::Appearance)).to_string()}
+                            onclick={ctx.link().callback(|_| Msg::Panel(Panel::Tracks))}><Icon name="captions"/></button>
+                        <button data-menu-trigger="" aria-label="Playback speed" aria-expanded={(self.panel == Some(Panel::Speed)).to_string()} onclick={ctx.link().callback(|_| Msg::Panel(Panel::Speed))}>{format!("{}×", state.speed)}</button>
+                        <IconButton label="Queue" icon="queue" expanded={self.queue} onclick={ctx.link().callback(|_| Msg::Queue)}/>
+                        <IconButton label={if self.fullscreen { "Exit full screen" } else { "Full screen" }} icon={if self.fullscreen { "shrink" } else { "expand" }} onclick={ctx.link().callback(|_| Msg::Fullscreen)}/>
+                    </div>
+                </div>
+                <div class="seek-row">
+                    <span class="time">{clock(time)}</span>
+                    <div id="seek-area" onpointermove={hover} onpointerleave={ctx.link().callback(|_| Msg::Hover(None))}>
+                        <div class="buffer" role="progressbar" aria-label="Buffered" aria-valuemin="0" aria-valuemax="100"
+                            aria-valuenow={(if duration > 0.0 { state.demuxer_cache_time / duration * 100.0 } else { 0.0 }).clamp(0.0, 100.0).to_string()}
+                            style={format!("width:{}%", if duration > 0.0 { (state.demuxer_cache_time / duration * 100.0).clamp(0.0, 100.0) } else { 0.0 })}/>
+                        <Slider label="Seek" value={time.min(duration.max(1.0))} max={duration.max(1.0)} step={0.1} disabled={duration <= 0.0}
+                            text={format!("{} of {}", clock(time), clock(duration))}
+                            oninput={ctx.link().callback(|value| Msg::Scrub(value, false))} oncommit={ctx.link().callback(|value| Msg::Scrub(value, true))}/>
+                        if duration > 0.0 {
+                            <div class="chapters" aria-hidden="true">{for state.chapter_list.iter().filter(|c| c.time > 0.0).map(|c| html! { <i style={format!("left:{}%", c.time / duration * 100.0)}/> })}</div>
+                            if let Some(hover) = self.hover {
+                                <output class="seek-tooltip glass" style={format!("left:{}%", (hover / duration * 100.0).clamp(5.0, 95.0))}>
+                                    {clock(hover)}
+                                    if let Some(title) = state.chapter_list.iter().rev().find(|c| c.time <= hover).and_then(|c| c.title.as_ref()) { <span class="muted">{title}</span> }
+                                </output>
+                            }
+                        }
+                    </div>
+                    <button class="time" aria-label="Toggle remaining time" onclick={self.action(ctx, Action::ToggleRemaining)}>
+                        {if self.view.preferences.remaining { format!("-{}", clock(duration - time)) } else { clock(duration) }}
+                    </button>
+                </div>
+            </section>
+        }
+    }
+
+    fn queue_view(&self, ctx: &Context<Self>) -> Html {
+        let state = &self.view.state;
+        html! {
+            <aside id="queue" class="glass deep" data-player-chrome="" aria-label="Queue">
+                <header><h2>{"Queue"}</h2>
+                    <button class="secondary" onclick={self.action(ctx, Action::CycleRepeat)}>{repeat_label(&state.loop_file, &state.loop_playlist)}</button>
+                    <button class="secondary" onclick={self.action(ctx, Action::OpenFiles { append: true, subtitles: false })}>{"Add"}</button>
+                </header>
+                <div class="queue-scroll"><ol>{for state.playlist.iter().enumerate().map(|(index, entry)| {
+                    let title = entry.title.clone().unwrap_or_else(|| file_name(&entry.filename));
+                    html! { <li key={entry.id} aria-current={entry.current.filter(|v| *v).map(|_| "true")}>
+                        <button class="queue-title" onclick={self.action(ctx, Action::SelectQueue { index })}>{&title}</button>
+                        <IconButton label={format!("Remove {title} from queue")} icon="x" onclick={self.action(ctx, Action::RemoveQueue { index })}/>
+                    </li> }
+                })}</ol>
+                if state.playlist.is_empty() { <p class="muted">{"Drop files here to queue them"}</p> }
+                </div>
+            </aside>
+        }
+    }
+
+    fn menu_view(&self, ctx: &Context<Self>, panel: Panel) -> Html {
+        let state = &self.view.state;
+        html! {
+            <div id="menu" class="menu glass" role="menu" aria-label={if panel == Panel::Speed { "Playback speed" } else { "Subtitles and audio" }} data-player-chrome="">
+                if panel == Panel::Speed {
+                    {for [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0].iter().map(|&value| html! {
+                        <button role="menuitemradio" aria-checked={(state.speed == value).to_string()} onclick={self.choose(ctx, Action::SetSpeed { value })}>
+                            {if value == 1.0 { "Normal".into() } else { format!("{value}×") }}
+                        </button>
+                    })}
+                } else {
+                    <h3>{"Subtitles"}</h3>
+                    <button role="menuitemradio" aria-checked={(!state.track_list.iter().any(|t| t.track_type == TrackType::Sub && t.selected == Some(true))).to_string()}
+                        onclick={self.choose(ctx, Action::SelectTrack { track_type: TrackType::Sub, id: None })}>{"Off"}</button>
+                    {for state.track_list.iter().filter(|t| t.track_type == TrackType::Sub).map(|t| html! {
+                        <button role="menuitemradio" aria-checked={t.selected.unwrap_or(false).to_string()} onclick={self.choose(ctx, Action::SelectTrack { track_type: TrackType::Sub, id: Some(t.id) })}>{track_name(t)}</button>
+                    })}
+                    <button role="menuitem" onclick={self.choose(ctx, Action::OpenFiles { append: false, subtitles: true })}>{"Add subtitle file…"}</button>
+                    <button role="menuitem" onclick={ctx.link().callback(|_| Msg::Panel(Panel::Appearance))}>{"Appearance…"}</button>
+                    if state.track_list.iter().filter(|t| t.track_type == TrackType::Audio).count() > 1 {
+                        <hr/><h3>{"Audio"}</h3>
+                        {for state.track_list.iter().filter(|t| t.track_type == TrackType::Audio).map(|t| html! {
+                            <button role="menuitemradio" aria-checked={t.selected.unwrap_or(false).to_string()} onclick={self.choose(ctx, Action::SelectTrack { track_type: TrackType::Audio, id: Some(t.id) })}>{track_name(t)}</button>
+                        })}
+                    }
+                }
+            </div>
+        }
+    }
+
+    fn appearance_view(&self, ctx: &Context<Self>) -> Html {
+        let value = self.appearance_value();
+        html! {
+            <section id="appearance" class="glass menu" data-slot="popover-content" role="dialog" aria-labelledby="subtitle-appearance-title" aria-describedby="subtitle-appearance-description" data-player-chrome="">
+                <header><h2 id="subtitle-appearance-title">{"Subtitle appearance"}</h2>
+                    <IconButton label="Close subtitle appearance" icon="x" onclick={ctx.link().callback(|_| Msg::ClosePanel)}/>
+                </header>
+                <div class="appearance-fields">
+                    <div class="field font-field"><span id="subtitle-font-label" class="muted">{"Font"}</span>
+                        <button id="font-trigger" class="secondary" aria-labelledby="subtitle-font-label subtitle-font-value" aria-haspopup="menu" aria-expanded={self.font_menu.to_string()} onclick={ctx.link().callback(|_| Msg::FontMenu)}><span id="subtitle-font-value">{&value.font}</span></button>
+                        if self.font_menu {
+                            <div id="font-menu" class="glass menu" role="menu" aria-label="Subtitle font">
+                                {for ["Segoe UI Semibold", "Arial", "Consolas"].iter().map(|&font| {
+                                    let mut next = value.clone(); next.font = font.into();
+                                    let link = ctx.link().clone();
+                                    html! { <button role="menuitemradio" aria-checked={(value.font == font).to_string()} onclick={Callback::from(move |_| {
+                                        link.send_message(Msg::Action(Action::SetSubtitleAppearance { value: next.clone() })); link.send_message(Msg::FontMenu);
+                                    })}>{font}</button> }
+                                })}
+                            </div>
+                        }
+                    </div>
+                    {for [("size", "Size", "Text size", value.size, 18.0, 72.0, 1.0),
+                        ("outline", "Outline", "Outline thickness", value.outline_size, 0.0, 6.0, 0.5),
+                        ("position", "Position", "Vertical position", value.position, 0.0, 100.0, 1.0)]
+                        .iter().map(|&(key, label, accessible, current, min, max, step)| {
+                            let value = value.clone();
+                            let oninput = ctx.link().callback(move |number| {
+                                let mut next = value.clone();
+                                match key { "size" => next.size = number, "outline" => next.outline_size = number, _ => next.position = number }
+                                Msg::Action(Action::SetSubtitleAppearance { value: next })
+                            });
+                            html! { <div class="field numeric"><span class="muted">{label}</span>
+                                <Slider label={accessible} value={current} {min} {max} {step} {oninput} text={format!("{current} {}", if key == "position" { "percent, 100 is bottom" } else { "scaled pixels" })}/>
+                                <output class="muted">{format!("{current}{}", if key == "position" { "%" } else { "" })}</output>
+                            </div> }
+                        })}
+                    {for [(false, "Text color", "Text"), (true, "Outline color", "Border")].iter().map(|&(outline, label, short)| html! {
+                        <div class="field" role="group" aria-label={label}><span class="muted">{short}</span><div class="swatches">
+                            {for [("White", "#FFFFFF"), ("Yellow", "#FFE066"), ("Green", "#A3E635"), ("Black", "#000000")].iter().map(|&(name, color)| {
+                                let mut next = value.clone();
+                                if outline { next.outline_color = color.into(); } else { next.color = color.into(); }
+                                html! { <button class="swatch" aria-label={format!("{label}: {name}")} title={name}
+                                    aria-pressed={(if outline { &value.outline_color } else { &value.color } == color).to_string()}
+                                    onclick={self.action(ctx, Action::SetSubtitleAppearance { value: next })}><span style={format!("background:{color}")}/></button> }
+                            })}
+                        </div></div>
+                    })}
+                </div>
+                <footer><p id="subtitle-appearance-description" class="muted" title="Applies to text subtitles. Styled ASS and image subtitles may retain their original appearance.">{"Saved automatically"}</p>
+                    <button aria-label="Reset to defaults" class="muted" onclick={self.action(ctx, Action::SetSubtitleAppearance { value: SubtitleAppearance::default() })}>{"Reset"}</button>
+                </footer>
+            </section>
+        }
+    }
+
+    fn help_view(&self, ctx: &Context<Self>) -> Html {
+        let shortcuts = [
+            ("Play or pause", "Space / K"),
+            ("Seek 5 seconds", "← / →"),
+            ("Seek 10 seconds", "J / L"),
+            ("Jump to 0–90%", "0–9"),
+            ("Step one frame", ", / ."),
+            ("Volume", "↓ / ↑"),
+            ("Mute", "M"),
+            ("Speed", "[ / ]"),
+            ("Previous or next", "P / N"),
+            ("Cycle subtitles", "C"),
+            ("Cycle audio track", "A"),
+            ("Subtitle delay", "Z / X"),
+            ("Full screen", "F / F11"),
+            ("Queue", "Q"),
+            ("Screenshot", "S"),
+            ("Keep on top", "T"),
+            ("Open file", "Ctrl+O"),
+            ("Shortcuts", "?"),
+        ];
+        html! {
+            <dialog id="help" class="glass" ref={self.help_ref.clone()} aria-labelledby="help-title" aria-describedby="help-description"
+                onclose={ctx.link().callback(|_| Msg::Help(false))}>
+                <header><h2 id="help-title">{"Keyboard shortcuts"}</h2><IconButton label="Close shortcuts" icon="x" onclick={ctx.link().callback(|_| Msg::Help(false))}/></header>
+                <p id="help-description" class="muted">{"Control playback from your keyboard."}</p>
+                <dl>{for shortcuts.iter().map(|(label, keys)| html! { <div><dt class="muted">{label}</dt><dd><kbd>{keys}</kbd></dd></div> })}</dl>
+            </dialog>
+        }
+    }
+}

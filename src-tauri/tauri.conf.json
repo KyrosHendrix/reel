@@ -4,12 +4,13 @@
   "version": "0.1.0",
   "identifier": "app.reel.player",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "trunk serve --config ui/Trunk.toml",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "trunk build --release --config ui/Trunk.toml",
     "frontendDist": "../dist"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",

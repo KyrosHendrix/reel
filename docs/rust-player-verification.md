@@ -1,5 +1,7 @@
 # Rust player verification
 
+This is the historical verification record for the player-core migration at `6ed7c84`. Its React tests and benchmarks do not describe the later Rust interface. Current setup is in the [README](../README.md), and current verification is in the [interface migration record](rust-ui-migration.md).
+
 The migration puts playback state, mpv event validation, file loading, queue operations, resume rules, seek scheduling, and preferences in Rust. React keeps the interface and temporary editing drafts. No layout or stylesheet source changed.
 
 ## Queue benchmark

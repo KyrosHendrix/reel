@@ -205,7 +205,7 @@ async function launch() {
     };
     await until(
       () => evaluate('Boolean(document.querySelector("#controls"))'),
-      "bundled React frontend",
+      "bundled Rust frontend",
     );
     const control = await until(async () => {
       const candidate = net.createConnection(`\\\\.\\pipe\\reel-${app.pid}`);
@@ -287,7 +287,7 @@ async function launch() {
       for (const type of ["keyDown", "keyUp"]) {
         await cdp({
           method: "Input.dispatchKeyEvent",
-          params: { type, key, windowsVirtualKeyCode: code },
+          params: { type, key, windowsVirtualKeyCode: code, ...(key === "Enter" && type === "keyDown" ? {text: "\r"} : {}) },
         });
       }
     }
@@ -586,6 +586,154 @@ try {
     before,
     after,
   });
+  const ui = restarted;
+  const invoke = (action: unknown) => ui.evaluate(
+    `window.__TAURI_INTERNALS__.invoke("player_action", {action:${JSON.stringify(action)}})`,
+  );
+  await ui.mpv("set_property", "pause", true);
+  await ui.key('body', "q", 81);
+  await until(() => ui.evaluate('Boolean(document.querySelector("#queue"))'), "queue shortcut");
+  const queueMedia = path.join(output, "queue-second.mkv");
+  await (await import("node:fs/promises")).copyFile(media, queueMedia);
+  await invoke({ type: "open_paths", paths: [queueMedia], append: true });
+  await until(() => ui.evaluate('document.querySelectorAll("#queue li").length === 2'), "native queue rendered");
+  await ui.click('#queue .queue-title', "queue-second.mkv");
+  await until(async () => (await ui.mpv("get_property", "path")) === queueMedia, "queue selection");
+  await ui.click('button[aria-label="Remove embedded-srt.mkv from queue"]');
+  await until(() => ui.evaluate('document.querySelectorAll("#queue li").length === 1'), "queue removal");
+  await ui.click("#queue .secondary", "Repeat off");
+  await until(async () => (await ui.mpv("get_property", "loop-playlist")) === "inf", "queue repeat all");
+  await ui.click("#queue .secondary", "Repeat all");
+  await until(async () => (await ui.mpv("get_property", "loop-file")) === "inf", "queue repeat one");
+  results.push({ check: "queue renders, selects, removes, and cycles repeat through the UI", status: "PASS" });
+
+  await ui.mpv("set_property", "pause", true);
+  await ui.mpv("seek", 6, "absolute+exact");
+  await ui.key("body", "j", 74);
+  await until(async () => Number(await ui.mpv("get_property", "time-pos")) < 1, "seek shortcut");
+  await ui.key("body", "9", 57);
+  await until(async () => Number(await ui.mpv("get_property", "time-pos")) >= 9.5, "fraction shortcut, allowing keyframe snapping");
+  await ui.key("body", "m", 77);
+  await until(async () => (await ui.mpv("get_property", "mute")) === true, "mute shortcut");
+  await ui.key("body", "m", 77);
+  await until(async () => (await ui.mpv("get_property", "mute")) === false, "unmute shortcut");
+  await ui.mpv("set_property", "volume", 50);
+  await ui.key('[role=slider][aria-label="Volume"]', "ArrowLeft", 37);
+  await until(async () => (await ui.mpv("get_property", "volume")) === 49, "native slider keyboard change");
+  assert.ok(Number(await ui.mpv("get_property", "time-pos")) >= 9.5, "volume arrows must not trigger seeking");
+  await ui.key('[role=slider][aria-label="Seek"]', "Home", 36);
+  await until(async () => Number(await ui.mpv("get_property", "time-pos")) < 1, "seek slider commit");
+  const wasRemaining = await ui.evaluate('document.querySelector("button[aria-label=\\"Toggle remaining time\\"]").textContent.startsWith("-")');
+  await ui.click('button[aria-label="Toggle remaining time"]');
+  await until(async () => (await ui.evaluate('document.querySelector("button[aria-label=\\"Toggle remaining time\\"]").textContent.startsWith("-")')) !== wasRemaining, "remaining-time display");
+  results.push({ check: "shortcuts and accessible sliders update native playback without key leakage", status: "PASS" });
+
+  await ui.click('button[aria-label="Playback speed"]');
+  await ui.key('#menu button', "End", 35);
+  await ui.key('#menu button:last-child', "Enter", 13);
+  await until(async () => (await ui.mpv("get_property", "speed")) === 2, "keyboard menu selection");
+  await ui.key("body", "?", 191);
+  await until(() => ui.evaluate('Boolean(document.querySelector("#help[open]"))'), "help dialog");
+  const positionBeforeHelp = await ui.mpv("get_property", "time-pos");
+  await ui.key("#help button", "j", 74);
+  assert.equal(await ui.mpv("get_property", "time-pos"), positionBeforeHelp, "help must suppress playback shortcuts");
+  await ui.key("#help button", "Escape", 27);
+  await until(() => ui.evaluate('!document.querySelector("#help[open]")'), "help escape");
+  results.push({ check: "menus support arrow navigation and help contains keyboard input", status: "PASS" });
+
+  await ui.appearance();
+  await ui.evaluate(`window.__reelOriginalInvoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (...args) => {
+      const result = await window.__reelOriginalInvoke(...args);
+      if (args[0] === "player_action" && args[1]?.action?.type === "set_subtitle_appearance")
+        await new Promise(resolve => setTimeout(resolve, 300));
+      return result;
+    };`);
+  try {
+    await ui.key('[role=slider][aria-label="Text size"]', "End", 35);
+    await ui.key('[role=slider][aria-label="Outline thickness"]', "End", 35);
+    assert.deepEqual(await ui.evaluate(`[...document.querySelectorAll("#appearance input")].slice(0,2).map(e=>Number(e.value))`), [72, 6]);
+    await until(async () => (await ui.mpv("get_property", "sub-font-size")) === 72 &&
+      (await ui.mpv("get_property", "sub-border-size")) === 6, "rapid draft changes applied");
+  } finally {
+    await ui.evaluate('window.__TAURI__.core.invoke = window.__reelOriginalInvoke; delete window.__reelOriginalInvoke;');
+  }
+  await ui.click('button[aria-label="Close subtitle appearance"]');
+  results.push({ check: "rapid subtitle edits retain the latest draft while native replies are delayed", status: "PASS" });
+
+  const newestTitle = await ui.evaluate('document.querySelector("#topbar span").textContent');
+  await ui.evaluate(`(async () => {
+    const current = await window.__TAURI__.core.invoke("player_snapshot");
+    const stale = structuredClone(current); stale.revision = 0; stale.state["media-title"] = "stale title";
+    await window.__TAURI__.event.emit("player-state", stale);
+    await window.__TAURI__.event.emit("player-state", {invalid:true});
+  })()`);
+  await delay(150);
+  assert.equal(await ui.evaluate('document.querySelector("#topbar span").textContent'), newestTitle);
+  await ui.evaluate('window.__TAURI__.event.emit("player-notice", "Native verification notice")');
+  await until(() => ui.evaluate('document.querySelector("#osd").textContent === "Native verification notice"'), "native notice");
+  results.push({ check: "stale and malformed snapshots cannot replace current state and native notices render", status: "PASS" });
+
+  await ui.evaluate('window.__TAURI__.event.emit("tauri://drag-enter", {})');
+  await until(() => ui.evaluate('Boolean(document.querySelector("#drop"))'), "native drag indicator");
+  await ui.evaluate(`window.__TAURI__.event.emit("tauri://drag-drop", {paths:[${JSON.stringify(media)}],position:{x:1100,y:100}})`);
+  await until(async () => trackList.safeParse(await ui.mpv("get_property", "track-list")).success &&
+    (await ui.evaluate('document.querySelectorAll("#queue li").length')) === 2, "drop onto queue appends");
+  await ui.evaluate('window.__TAURI__.event.emit("tauri://drag-drop", {invalid:true})');
+  await delay(150);
+  assert.equal(await ui.evaluate('document.querySelectorAll("#queue li").length'), 2);
+  results.push({ check: "Tauri drop events append onto the queue and malformed payloads are ignored", status: "PASS" });
+
+  await ui.key("body", "f", 70);
+  await until(() => ui.evaluate('document.querySelector("#app").dataset.fullscreen === "true"'), "fullscreen entry");
+  assert.equal(await ui.evaluate('window.__TAURI__.window.getCurrentWindow().isFullscreen()'), true);
+  await ui.key("body", "Escape", 27);
+  await until(() => ui.evaluate('document.querySelector("#app").dataset.fullscreen === "false"'), "fullscreen exit");
+  await ui.key("body", "t", 84);
+  await until(() => ui.evaluate('window.__TAURI__.window.getCurrentWindow().isAlwaysOnTop()'), "pin entry");
+  await ui.key("body", "t", 84);
+  await until(async () => !(await ui.evaluate('window.__TAURI__.window.getCurrentWindow().isAlwaysOnTop()')), "pin exit");
+  results.push({ check: "fullscreen and pin shortcuts change the actual native window", status: "PASS" });
+
+  await ui.evaluate(`window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(440,280))`);
+  await delay(250);
+  const compact = await ui.evaluate(`(() => {
+    const controls = document.querySelector("#controls").getBoundingClientRect();
+    return {width:innerWidth,height:innerHeight,controls:controls.toJSON(),
+      buttons:[...document.querySelectorAll("#controls button")].filter(e=>getComputedStyle(e).display !== "none").map(e=>e.getBoundingClientRect().toJSON())};
+  })()`);
+  const compactSchema = z.object({width:z.number(),height:z.number(),controls:z.object({left:z.number(),right:z.number(),bottom:z.number()}),
+    buttons:z.array(z.object({left:z.number(),right:z.number()}))});
+  const small = compactSchema.parse(compact);
+  assert.ok(small.controls.left >= 0 && small.controls.right <= small.width && small.controls.bottom <= small.height);
+  assert.ok(small.buttons.every(b => b.left >= 0 && b.right <= small.width));
+  await ui.screenshot("controls-small.png");
+  await ui.evaluate('window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(1120,660))');
+  await ui.evaluate('document.activeElement?.blur()');
+  await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:100,y:200}});
+  await ui.mpv("set_property", "pause", false);
+  await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "hidden"'), "playback chrome auto-hide");
+  await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:120,y:220}});
+  await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "shown"'), "pointer wakes chrome");
+  results.push({ check: "controls fit the minimum window and auto-hide wakes on pointer movement", status: "PASS" });
+
+  await ui.mpv("set_property", "pause", true);
+  await ui.evaluate(`(async () => {
+    const view = await window.__TAURI__.core.invoke("player_snapshot");
+    view.revision += 100;
+    view.state["track-list"].push(
+      {id:91,type:"sub",lang:"th"},
+      {id:92,type:"sub",lang:"not_a_language"},
+      {id:93,type:"sub",title:"<img src=x onerror=alert(1)>"},
+    );
+    await window.__TAURI__.event.emit("player-state", view);
+  })()`);
+  await ui.click('button[aria-label="Subtitles and audio"]');
+  await until(() => ui.evaluate('document.querySelector("#menu").textContent.includes("Thai")'), "localized track name");
+  assert.equal(await ui.evaluate('document.querySelector("#menu").textContent.includes("not_a_language")'), true);
+  assert.equal(await ui.evaluate('document.querySelector("#menu img") === null && document.querySelector("#menu").textContent.includes("<img src=x onerror=alert(1)>")'), true);
+  results.push({ check: "track labels use platform language names, handle invalid codes, and escape markup", status: "PASS" });
+
   await writeFile(
     path.join(output, "results.json"),
     JSON.stringify({ executable, media, results }, null, 2),
