@@ -5,6 +5,41 @@ import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
+
+const cdpMessage = z.object({
+  id: z.number().optional(),
+  result: z
+    .object({
+      result: z.object({ value: z.unknown().optional() }).optional(),
+      exceptionDetails: z.unknown().optional(),
+      data: z.string().optional(),
+    })
+    .optional(),
+});
+const mpvMessage = z.object({
+  request_id: z.number().optional(),
+  error: z.string().optional(),
+  data: z.unknown().optional(),
+});
+const debugTargets = z.array(
+  z.object({ type: z.string(), webSocketDebuggerUrl: z.string().optional() }),
+);
+const trackList = z.array(
+  z.looseObject({
+    type: z.string(),
+    codec: z.string().optional(),
+    external: z.boolean().optional(),
+    selected: z.boolean().optional(),
+  }),
+);
+const point = z.object({ x: z.number(), y: z.number() });
+const size = z.object({ width: z.number(), height: z.number() });
+const popoverBounds = size.extend({
+  scrollHeight: z.number(),
+  clientHeight: z.number(),
+  overlay: z.boolean(),
+});
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const output = path.join(root, "src-tauri/target/subtitle-proof");
@@ -53,10 +88,15 @@ const generated = spawnSync(
 );
 assert.equal(generated.status, 0, generated.stderr);
 
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-async function until(action, label, timeout = 20000) {
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Polls `action` until it returns a truthy value, or throws after `timeout` ms. */
+async function until<T>(
+  action: () => T | Promise<T>,
+  label: string,
+  timeout = 20000,
+) {
   const end = Date.now() + timeout;
-  let failure;
+  let failure: unknown;
   while (Date.now() < end) {
     try {
       const result = await action();
@@ -69,22 +109,31 @@ async function until(action, label, timeout = 20000) {
   throw new Error(`Timed out: ${label}`, { cause: failure });
 }
 
-function rpc(transport, send, eventName, decode) {
+/** Matches responses to requests by id over a transport that the caller wires to `receive`. */
+function rpc<Command, Message extends { id?: number; request_id?: number }>(
+  send: (command: Command, id: number) => void,
+) {
   let id = 0;
-  const pending = new Map();
-  const handle = (event) => {
-    for (const message of decode(event)) {
-      const entry = pending.get(message.id ?? message.request_id);
+  const pending = new Map<
+    number,
+    {
+      resolve: (message: Message) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  const receive = (messages: Message[]) => {
+    for (const message of messages) {
+      const key = message.id ?? message.request_id;
+      if (key === undefined) continue;
+      const entry = pending.get(key);
       if (!entry) continue;
       clearTimeout(entry.timer);
-      pending.delete(message.id ?? message.request_id);
+      pending.delete(key);
       entry.resolve(message);
     }
   };
-  if (transport.addEventListener) transport.addEventListener(eventName, handle);
-  else transport.on(eventName, handle);
-  return (command) =>
-    new Promise((resolve, reject) => {
+  const call = (command: Command) =>
+    new Promise<Message>((resolve, reject) => {
       const current = ++id;
       const timer = setTimeout(() => {
         pending.delete(current);
@@ -93,13 +142,17 @@ function rpc(transport, send, eventName, decode) {
       pending.set(current, { resolve, timer });
       send(command, current);
     });
+  return { call, receive };
 }
 
+/** Starts Reel on the sample media and connects to its webview debugger and mpv pipe. */
 async function launch() {
   const server = net.createServer();
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const port = server.address().port;
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const port = address.port;
   await new Promise((resolve) => server.close(resolve));
   const app = spawn(executable, [media], {
     cwd: path.dirname(executable),
@@ -115,30 +168,34 @@ async function launch() {
   app.on("error", (error) => {
     throw error;
   });
-  let ws;
-  let pipe;
+  let ws: WebSocket | undefined;
+  let pipe: net.Socket | undefined;
   try {
-    const target = await until(async () => {
-      const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then(
-        (r) => r.json(),
-      );
-      return targets.find(
-        (target) => target.type === "page" && target.webSocketDebuggerUrl,
-      );
+    const debuggerUrl = await until(async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+      return debugTargets
+        .parse(await response.json())
+        .find((target) => target.type === "page" && target.webSocketDebuggerUrl)
+        ?.webSocketDebuggerUrl;
     }, "native WebView2 debugging endpoint");
-    ws = new WebSocket(target.webSocketDebuggerUrl);
-    await once(ws, "open");
-    const cdp = rpc(
-      ws,
-      (command, id) => ws.send(JSON.stringify({ ...command, id })),
-      "message",
-      (event) => [JSON.parse(event.data)],
+    const socket = new WebSocket(debuggerUrl);
+    ws = socket;
+    await once(socket, "open");
+    const cdpRpc = rpc<
+      { method: string; params: Record<string, unknown> },
+      z.infer<typeof cdpMessage>
+    >((command, id) => socket.send(JSON.stringify({ ...command, id })));
+    socket.addEventListener("message", (event) =>
+      cdpRpc.receive([cdpMessage.parse(JSON.parse(event.data))]),
     );
-    const evaluate = async (expression) => {
+    const cdp = cdpRpc.call;
+    /** Evaluates an expression in the webview and returns its value. */
+    const evaluate = async (expression: string) => {
       const response = await cdp({
         method: "Runtime.evaluate",
         params: { expression, awaitPromise: true, returnByValue: true },
       });
+      assert.ok(response.result?.result, JSON.stringify(response));
       assert.ok(
         !response.result.exceptionDetails,
         JSON.stringify(response.result.exceptionDetails),
@@ -149,32 +206,32 @@ async function launch() {
       () => evaluate('Boolean(document.querySelector("#controls"))'),
       "bundled React frontend",
     );
-    await until(async () => {
+    const control = await until(async () => {
       const candidate = net.createConnection(`\\\\.\\pipe\\reel-${app.pid}`);
       try {
         await once(candidate, "connect");
-        pipe = candidate;
-        return true;
+        return candidate;
       } catch {
         candidate.destroy();
-        return false;
+        return null;
       }
     }, "mpv control pipe");
+    pipe = control;
     let buffer = "";
-    const request = rpc(
-      pipe,
-      (command, id) =>
-        pipe.write(JSON.stringify({ command, request_id: id }) + "\n"),
-      "data",
-      (chunk) => {
-        buffer += chunk.toString();
-        const lines = buffer.split("\n");
-        buffer = lines.pop();
-        return lines.filter(Boolean).map((line) => JSON.parse(line));
-      },
+    const mpvRpc = rpc<unknown[], z.infer<typeof mpvMessage>>((command, id) =>
+      control.write(JSON.stringify({ command, request_id: id }) + "\n"),
     );
-    const mpv = async (...command) => {
-      const response = await request(command);
+    control.on("data", (chunk) => {
+      buffer += chunk.toString();
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      mpvRpc.receive(
+        lines.filter(Boolean).map((line) => mpvMessage.parse(JSON.parse(line))),
+      );
+    });
+    /** Sends an mpv IPC command and returns its data, failing unless mpv reports success. */
+    const mpv = async (...command: unknown[]) => {
+      const response = await mpvRpc.call(command);
       assert.equal(
         response.error,
         "success",
@@ -190,14 +247,15 @@ async function launch() {
     await mpv("seek", 1, "absolute+exact");
     await until(
       async () =>
-        (await mpv("get_property", "sub-text"))?.includes(
+        String(await mpv("get_property", "sub-text")).includes(
           "Reel subtitle appearance",
         ),
       "embedded SRT rendering",
     );
-    async function click(selector, text) {
+    /** Clicks the centre of the first matching element with real mouse events. */
+    async function click(selector: string, text?: string) {
       await delay(180);
-      const point = await until(
+      const center = await until(
         () =>
           evaluate(`(() => {
         const element = [...document.querySelectorAll(${JSON.stringify(selector)})].find(e => ${text ? `e.textContent.trim() === ${JSON.stringify(text)}` : "true"});
@@ -210,12 +268,18 @@ async function launch() {
       for (const type of ["mousePressed", "mouseReleased"]) {
         await cdp({
           method: "Input.dispatchMouseEvent",
-          params: { type, ...point, button: "left", clickCount: 1 },
+          params: {
+            type,
+            ...point.parse(center),
+            button: "left",
+            clickCount: 1,
+          },
         });
       }
       await delay(100);
     }
-    async function key(selector, key, code) {
+    /** Focuses the element and presses one key through CDP. */
+    async function key(selector: string, key: string, code: number) {
       await evaluate(
         `document.querySelector(${JSON.stringify(selector)}).focus()`,
       );
@@ -226,6 +290,7 @@ async function launch() {
         });
       }
     }
+    /** Opens the subtitle appearance popover from the track menu. */
     async function appearance() {
       await click('button[aria-label="Subtitles and audio"]');
       await screenshot("track-menu.png");
@@ -235,15 +300,15 @@ async function launch() {
         "appearance dialog",
       );
     }
-    async function screenshot(name) {
+    /** Saves a PNG of the webview into the evidence folder. */
+    async function screenshot(name: string) {
       const response = await cdp({
         method: "Page.captureScreenshot",
         params: { format: "png" },
       });
-      await writeFile(
-        path.join(output, name),
-        Buffer.from(response.result.data, "base64"),
-      );
+      const data = response.result?.data;
+      assert.ok(data, JSON.stringify(response));
+      await writeFile(path.join(output, name), Buffer.from(data, "base64"));
     }
     return {
       app,
@@ -265,7 +330,10 @@ async function launch() {
   }
 }
 
-async function close(session) {
+type Session = Awaited<ReturnType<typeof launch>>;
+
+/** Closes the window through the UI, then kills the process if it lingers. */
+async function close(session: Session) {
   session.pipe.destroy();
   try {
     await session.evaluate(
@@ -281,12 +349,13 @@ async function close(session) {
   }
 }
 
-const results = [];
-let session;
+const results: { check: string; status: "PASS"; [detail: string]: unknown }[] =
+  [];
+let session: Session | undefined;
 try {
   session = await launch();
   const { mpv, click, key, evaluate } = session;
-  const tracks = await mpv("get_property", "track-list");
+  const tracks = trackList.parse(await mpv("get_property", "track-list"));
   assert.ok(
     tracks.some(
       (track) =>
@@ -325,12 +394,12 @@ try {
     "sub-border-color": "#000000",
     "sub-pos": 70,
   };
-  const actual = {};
+  const actual: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(expected)) {
     await until(async () => {
       actual[name] = await mpv("get_property", name);
       if (typeof value === "string" && value.startsWith("#")) {
-        const color = actual[name].toUpperCase().replace(/^#/, "");
+        const color = String(actual[name]).toUpperCase().replace(/^#/, "");
         const rgb = value.slice(1);
         return [rgb, rgb + "FF", "FF" + rgb].includes(color);
       }
@@ -343,8 +412,10 @@ try {
     status: "PASS",
     actual,
   });
-  const bounds = await evaluate(
-    '(() => { const p=document.querySelector("[data-slot=popover-content]"); const r=p.getBoundingClientRect(); return {width:r.width,height:r.height,scrollHeight:p.scrollHeight,clientHeight:p.clientHeight,overlay:!!document.querySelector("[data-slot=dialog-overlay]")}; })()',
+  const bounds = popoverBounds.parse(
+    await evaluate(
+      '(() => { const p=document.querySelector("[data-slot=popover-content]"); const r=p.getBoundingClientRect(); return {width:r.width,height:r.height,scrollHeight:p.scrollHeight,clientHeight:p.clientHeight,overlay:!!document.querySelector("[data-slot=dialog-overlay]")}; })()',
+    ),
   );
   assert.equal(bounds.width, 300);
   assert.ok(
@@ -361,42 +432,48 @@ try {
   await delay(300);
   await session.screenshot("appearance-dialog.png");
   await mpv("screenshot-to-file", path.join(output, "after.png"), "subtitles");
-  const saved = await evaluate('localStorage.getItem("subtitle-appearance")');
-  assert.equal(JSON.parse(saved).size, 72);
+  const saved = z
+    .string()
+    .parse(await evaluate('localStorage.getItem("subtitle-appearance")'));
+  const savedAppearance = z
+    .looseObject({ size: z.number() })
+    .parse(JSON.parse(saved));
+  assert.equal(savedAppearance.size, 72);
   await close(session);
   session = undefined;
-  session = await launch();
+  const restarted = await launch();
+  session = restarted;
   await until(
-    async () => (await session.mpv("get_property", "sub-font-size")) === 72,
+    async () => (await restarted.mpv("get_property", "sub-font-size")) === 72,
     "saved size restored after process restart",
   );
   await until(
-    async () => (await session.mpv("get_property", "sub-pos")) === 70,
+    async () => (await restarted.mpv("get_property", "sub-pos")) === 70,
     "saved position restored after process restart",
   );
   assert.equal(
-    await session.evaluate('localStorage.getItem("subtitle-appearance")'),
+    await restarted.evaluate('localStorage.getItem("subtitle-appearance")'),
     saved,
   );
   results.push({
     check: "saved appearance survives a real application restart",
     status: "PASS",
-    saved: JSON.parse(saved),
+    saved: savedAppearance,
   });
-  await session.appearance();
-  await session.click('button[aria-label="Reset to defaults"]');
+  await restarted.appearance();
+  await restarted.click('button[aria-label="Reset to defaults"]');
   await until(
     async () =>
-      (await session.mpv("get_property", "sub-font-size")) === 42 &&
-      (await session.mpv("get_property", "sub-pos")) === 100,
+      (await restarted.mpv("get_property", "sub-font-size")) === 42 &&
+      (await restarted.mpv("get_property", "sub-pos")) === 100,
     "reset reaches mpv",
   );
   results.push({ check: "reset restores native defaults", status: "PASS" });
-  await session.screenshot("appearance-compact.png");
-  await session.click('button[aria-label="Close subtitle appearance"]');
+  await restarted.screenshot("appearance-compact.png");
+  await restarted.click('button[aria-label="Close subtitle appearance"]');
   await until(
     () =>
-      session.evaluate(
+      restarted.evaluate(
         'document.activeElement?.getAttribute("aria-label") === "Subtitles and audio"',
       ),
     "focus restored to subtitles button",
@@ -405,8 +482,10 @@ try {
     check: "closing the popover restores keyboard focus",
     status: "PASS",
   });
-  const controls = await session.evaluate(
-    '(() => { const p=document.getElementById("controls"); const r=p.getBoundingClientRect(); return {width:r.width,height:r.height}; })()',
+  const controls = size.parse(
+    await restarted.evaluate(
+      '(() => { const p=document.getElementById("controls"); const r=p.getBoundingClientRect(); return {width:r.width,height:r.height}; })()',
+    ),
   );
   assert.equal(controls.width, 640);
   assert.ok(controls.height <= 84);
@@ -415,18 +494,20 @@ try {
     status: "PASS",
     controls,
   });
-  await session.screenshot("controls-compact.png");
-  await session.mpv("sub-add", srt, "select");
+  await restarted.screenshot("controls-compact.png");
+  await restarted.mpv("sub-add", srt, "select");
   await until(
     async () =>
-      (await session.mpv("get_property", "track-list")).some(
-        (track) => track.type === "sub" && track.external && track.selected,
-      ),
+      trackList
+        .parse(await restarted.mpv("get_property", "track-list"))
+        .some(
+          (track) => track.type === "sub" && track.external && track.selected,
+        ),
     "external SRT selected",
   );
   await until(
     async () =>
-      (await session.mpv("get_property", "sub-text"))?.includes(
+      String(await restarted.mpv("get_property", "sub-text")).includes(
         "Reel subtitle appearance",
       ),
     "external SRT renders",
@@ -437,7 +518,7 @@ try {
   });
   for (const name of ["before.png", "after.png"])
     assert.ok((await readFile(path.join(output, name))).length > 1000);
-  const pixels = (name) => {
+  const pixels = (name: string) => {
     const decoded = spawnSync(
       "ffmpeg",
       [
