@@ -163,6 +163,7 @@ async function launch() {
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
       WEBVIEW2_USER_DATA_FOLDER: profile,
       APPDATA: path.join(profile, "roaming"),
+      REEL_CONFIG_DIR: path.join(profile, "native"),
     },
   });
   app.on("error", (error) => {
@@ -412,6 +413,22 @@ try {
     status: "PASS",
     actual,
   });
+  const invokePlayer = (action: unknown) => evaluate(
+    `window.__TAURI_INTERNALS__.invoke("player_action", { action: ${JSON.stringify(action)} })`,
+  );
+  await invokePlayer({ type: "set_subtitle_margin", value: 36 });
+  await invokePlayer({ type: "set_volume", value: 37 });
+  await until(async () => (await mpv("get_property", "volume")) === 37, "semantic volume action reaches mpv");
+  const nativeView = z.object({
+    revision: z.number(), state: z.object({ volume: z.number() }),
+    preferences: z.object({ volume: z.number(), remaining: z.boolean() }),
+  }).parse(await evaluate('window.__TAURI_INTERNALS__.invoke("player_snapshot")'));
+  assert.equal(nativeView.state.volume, 37);
+  assert.equal(nativeView.preferences.volume, 37);
+  await invokePlayer({ type: "toggle_remaining" });
+  const invalidSpeed = await evaluate('window.__TAURI_INTERNALS__.invoke("player_action", {action:{type:"set_speed",value:-1}}).then(() => false, () => true)');
+  assert.equal(invalidSpeed, true, "Rust rejects invalid playback speed");
+  results.push({ check: "semantic IPC updates native state and rejects invalid actions", status: "PASS" });
   const bounds = popoverBounds.parse(
     await evaluate(
       '(() => { const p=document.querySelector("[data-slot=popover-content]"); const r=p.getBoundingClientRect(); return {width:r.width,height:r.height,scrollHeight:p.scrollHeight,clientHeight:p.clientHeight,overlay:!!document.querySelector("[data-slot=dialog-overlay]")}; })()',
@@ -432,9 +449,12 @@ try {
   await delay(300);
   await session.screenshot("appearance-dialog.png");
   await mpv("screenshot-to-file", path.join(output, "after.png"), "subtitles");
-  const saved = z
-    .string()
-    .parse(await evaluate('localStorage.getItem("subtitle-appearance")'));
+  const preferencesFile = path.join(profile, "native", "preferences.json");
+  const saved = await until(async () => {
+    const preferences = z.object({ subtitleAppearance: z.looseObject({ size: z.number() }) })
+      .parse(JSON.parse(await readFile(preferencesFile, "utf8")));
+    return preferences.subtitleAppearance.size === 72 ? JSON.stringify(preferences.subtitleAppearance) : null;
+  }, "appearance saved by the Rust player");
   const savedAppearance = z
     .looseObject({ size: z.number() })
     .parse(JSON.parse(saved));
@@ -451,9 +471,11 @@ try {
     async () => (await restarted.mpv("get_property", "sub-pos")) === 70,
     "saved position restored after process restart",
   );
-  assert.equal(
-    await restarted.evaluate('localStorage.getItem("subtitle-appearance")'),
-    saved,
+  assert.deepEqual(
+    z.object({ subtitleAppearance: z.unknown() }).parse(
+      JSON.parse(await readFile(preferencesFile, "utf8")),
+    ).subtitleAppearance,
+    savedAppearance,
   );
   results.push({
     check: "saved appearance survives a real application restart",

@@ -54,7 +54,7 @@ const dropSchema = z.object({
 });
 
 export default function App() {
-  const { state, actions, subtitleAppearance, message, notify } = usePlayer();
+  const { state, actions, subtitleAppearance, remaining, message, notify } = usePlayer();
   const [queueOpen, setQueueOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -68,6 +68,7 @@ export default function App() {
   const press = useRef<{ x: number; y: number } | null>(null);
   const lastPointer = useRef("");
   const fitted = useRef<string | null>(null);
+  const subtitlesActive = state["track-list"].some((track) => track.type === "sub" && track.selected);
   const canHide = useEffectEvent(
     () =>
       !state.pause &&
@@ -115,15 +116,15 @@ export default function App() {
   }, [wake, state.pause, state["idle-active"], helpOpen, menuOpen]);
   useEffect(() => {
     const margin =
-      chrome && state["track-list"].some((t) => t.type === "sub" && t.selected)
+      chrome && subtitlesActive
         ? Math.round(
             (((document.getElementById("controls")?.offsetHeight ?? 100) + 40) /
               innerHeight) *
               720,
           )
         : 36;
-    void actions.property("sub-margin-y", margin);
-  }, [chrome, state["track-list"], actions]);
+    void actions({ type: "set_subtitle_margin", value: margin });
+  }, [chrome, subtitlesActive, actions]);
   useEffect(() => {
     let disposed = false;
     const fit = async () => {
@@ -172,7 +173,7 @@ export default function App() {
       queue !== null &&
       parsed.data.position.x / devicePixelRatio >=
         queue.getBoundingClientRect().left;
-    void actions.openPaths(parsed.data.paths, append);
+    void actions({ type: "open_paths", paths: parsed.data.paths, append });
   });
   const onKey = useEffectEvent((event: KeyboardEvent) => {
     if (event.altKey || event.metaKey || event.defaultPrevented) return;
@@ -203,43 +204,43 @@ export default function App() {
     if (event.ctrlKey) {
       if (event.key.toLowerCase() === "o") {
         event.preventDefault();
-        void actions.openFiles();
+        void actions({ type: "open_files", append: false, subtitles: false });
       }
       return;
     }
     const key = event.key.toLowerCase();
     const keymap: Record<string, () => unknown> = {
-      " ": actions.togglePause,
-      k: actions.togglePause,
-      arrowleft: () => actions.seekBy(-5),
-      arrowright: () => actions.seekBy(5),
-      j: () => actions.seekBy(-10),
-      l: () => actions.seekBy(10),
-      arrowup: () => actions.changeVolume(5),
-      arrowdown: () => actions.changeVolume(-5),
-      m: actions.toggleMute,
-      ",": () => actions.command("frame-back-step"),
-      ".": () => actions.command("frame-step"),
-      "[": () => actions.stepSpeed(-1),
-      "]": () => actions.stepSpeed(1),
-      p: actions.previous,
-      n: () => actions.command("playlist-next"),
-      c: () => actions.cycleTrack("sub"),
-      a: () => actions.cycleTrack("audio"),
-      z: () => actions.shiftSubtitles(-0.1),
-      x: () => actions.shiftSubtitles(0.1),
+      " ": () => actions({ type: "toggle_pause" }),
+      k: () => actions({ type: "toggle_pause" }),
+      arrowleft: () => actions({ type: "seek_by", delta: -5 }),
+      arrowright: () => actions({ type: "seek_by", delta: 5 }),
+      j: () => actions({ type: "seek_by", delta: -10 }),
+      l: () => actions({ type: "seek_by", delta: 10 }),
+      arrowup: () => actions({ type: "change_volume", delta: 5 }),
+      arrowdown: () => actions({ type: "change_volume", delta: -5 }),
+      m: () => actions({ type: "toggle_mute" }),
+      ",": () => actions({ type: "frame_step", backwards: true }),
+      ".": () => actions({ type: "frame_step", backwards: false }),
+      "[": () => actions({ type: "step_speed", direction: -1 }),
+      "]": () => actions({ type: "step_speed", direction: 1 }),
+      p: () => actions({ type: "previous" }),
+      n: () => actions({ type: "next" }),
+      c: () => actions({ type: "cycle_track", track_type: "sub" }),
+      a: () => actions({ type: "cycle_track", track_type: "audio" }),
+      z: () => actions({ type: "shift_subtitles", delta: -0.1 }),
+      x: () => actions({ type: "shift_subtitles", delta: 0.1 }),
       f: toggleFullscreen,
       f11: toggleFullscreen,
       enter: toggleFullscreen,
       q: () => setQueueOpen((open) => !open),
-      s: actions.screenshot,
+      s: () => actions({ type: "screenshot" }),
       t: togglePin,
       "?": () => setHelpOpen((open) => !open),
     };
     if (/^[0-9]$/.test(key)) {
       event.preventDefault();
       if (state.duration)
-        void actions.command("seek", Number(key) * 10, "absolute-percent");
+        void actions({ type: "jump", fraction: Number(key) / 10 });
       return;
     }
     const run = keymap[key];
@@ -270,7 +271,7 @@ export default function App() {
       const text =
         event.clipboardData?.getData("text").trim().replace(/^"|"$/g, "") ?? "";
       if (/^(https?:\/\/|[a-z]:[\\/]|\\\\)/i.test(text))
-        void actions.openPaths([text]);
+        void actions({ type: "open_paths", paths: [text], append: false });
     };
     const key = (event: KeyboardEvent) => onKey(event);
     const wheel = (event: WheelEvent) => {
@@ -278,7 +279,7 @@ export default function App() {
         event.target instanceof Element &&
         !event.target.closest("[role=menu], #queue, [role=dialog]")
       )
-        void actions.changeVolume(event.deltaY < 0 ? 5 : -5);
+        void actions({ type: "change_volume", delta: event.deltaY < 0 ? 5 : -5 });
     };
     const context = (event: MouseEvent) => event.preventDefault();
     document.addEventListener("paste", paste);
@@ -336,7 +337,7 @@ export default function App() {
             press.current = null;
           }}
           onClick={() => {
-            if (press.current) void actions.togglePause();
+            if (press.current) void actions({ type: "toggle_pause" });
             press.current = null;
           }}
           onDoubleClick={() => void toggleFullscreen()}
@@ -358,7 +359,7 @@ export default function App() {
             <p className="text-muted-foreground">
               Video, audio, a folder, or paste a link
             </p>
-            <Button size="lg" onClick={() => void actions.openFiles()}>
+            <Button size="lg" onClick={() => void actions({ type: "open_files", append: false, subtitles: false })}>
               Open file <Kbd>Ctrl O</Kbd>
             </Button>
             <Button
@@ -457,6 +458,7 @@ export default function App() {
           state={state}
           actions={actions}
           subtitleAppearance={subtitleAppearance}
+          remaining={remaining}
           fullscreen={fullscreen}
           toggleFullscreen={() => void toggleFullscreen()}
           queueOpen={queueOpen}

@@ -24,29 +24,4 @@ export const subtitleAppearanceSchema = z.object({
 });
 
 export type SubtitleAppearance = z.infer<typeof subtitleAppearanceSchema>;
-export const subtitleAppearanceKey = "subtitle-appearance";
 export const defaultSubtitleAppearance = subtitleAppearanceSchema.parse({});
-
-export function readSubtitleAppearance(): SubtitleAppearance {
-  try {
-    const stored = localStorage.getItem(subtitleAppearanceKey);
-    return stored
-      ? subtitleAppearanceSchema.parse(JSON.parse(stored))
-      : defaultSubtitleAppearance;
-  } catch {
-    return defaultSubtitleAppearance;
-  }
-}
-
-export function subtitleProperties(
-  appearance: SubtitleAppearance,
-): Record<string, string | number> {
-  return {
-    "sub-font": appearance.font,
-    "sub-font-size": appearance.size,
-    "sub-color": appearance.color,
-    "sub-border-color": appearance.outlineColor,
-    "sub-border-size": appearance.outlineSize,
-    "sub-pos": appearance.position,
-  };
-}

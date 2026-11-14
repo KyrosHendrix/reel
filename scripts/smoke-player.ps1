@@ -8,6 +8,9 @@ $pipe = $null
 $writer = $null
 $reader = $null
 $mediaPath = Join-Path ([IO.Path]::GetTempPath()) ("reel-smoke-" + [guid]::NewGuid() + '.wav')
+$profilePath = Join-Path ([IO.Path]::GetTempPath()) ("reel-smoke-profile-" + [guid]::NewGuid())
+$previousConfig = $env:REEL_CONFIG_DIR
+$previousWebview = $env:WEBVIEW2_USER_DATA_FOLDER
 
 try {
     $audio = [IO.BinaryWriter]::new([IO.File]::Create($mediaPath))
@@ -29,7 +32,14 @@ try {
     } finally { $audio.Dispose() }
 
     $resolvedExecutable = (Resolve-Path -LiteralPath $Executable).Path
-    $appProcess = Start-Process -FilePath $resolvedExecutable -ArgumentList ('"' + $mediaPath + '"') -PassThru -WindowStyle Hidden
+    $env:REEL_CONFIG_DIR = Join-Path $profilePath 'native'
+    $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profilePath 'webview'
+    try {
+        $appProcess = Start-Process -FilePath $resolvedExecutable -ArgumentList ('"' + $mediaPath + '"') -PassThru -WindowStyle Hidden
+    } finally {
+        $env:REEL_CONFIG_DIR = $previousConfig
+        $env:WEBVIEW2_USER_DATA_FOLDER = $previousWebview
+    }
     $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', "reel-$($appProcess.Id)", [IO.Pipes.PipeDirection]::InOut)
     $pipe.Connect(30000)
     $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false), 1024, $true)
@@ -57,7 +67,7 @@ try {
     } while ([DateTime]::UtcNow -lt $deadline)
     if ($openedPath -ne $mediaPath) { throw "The bundled frontend did not open the command-line media file. mpv path: $openedPath" }
     if ($null -eq $duration -or [Math]::Abs($duration - 2) -gt 0.1) { throw "Unexpected media duration: $duration" }
-    Write-Output 'PASS: bundled React startup -> initial_files -> mpv loadfile; duration = 2 seconds'
+    Write-Output 'PASS: Rust startup -> mpv loadfile; duration = 2 seconds'
 } finally {
     if ($writer) { $writer.Dispose() }
     if ($reader) { $reader.Dispose() }

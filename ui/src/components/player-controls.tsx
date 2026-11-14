@@ -33,6 +33,7 @@ export function PlayerControls({
   state,
   actions,
   subtitleAppearance,
+  remaining,
   fullscreen,
   toggleFullscreen,
   queueOpen,
@@ -40,7 +41,7 @@ export function PlayerControls({
   onMenuChange,
 }: Pick<
   ReturnType<typeof usePlayer>,
-  "state" | "actions" | "subtitleAppearance"
+  "state" | "actions" | "subtitleAppearance" | "remaining"
 > & {
   fullscreen: boolean;
   toggleFullscreen: () => void;
@@ -50,9 +51,6 @@ export function PlayerControls({
 }) {
   const [scrub, setScrub] = useState<number | null>(null);
   const [hover, setHover] = useState<number | null>(null);
-  const [remaining, setRemaining] = useState(
-    () => localStorage.getItem("remaining") === "1",
-  );
   const time = scrub ?? state["time-pos"];
   const chapter =
     hover === null
@@ -77,7 +75,7 @@ export function PlayerControls({
             size="icon-sm"
             label={state.mute ? "Unmute" : "Mute"}
             shortcut="M"
-            onClick={() => void actions.toggleMute()}
+            onClick={() => void actions({ type: "toggle_mute" })}
           >
             {state.mute || !state.volume ? <VolumeX /> : <Volume2 />}
           </IconButton>
@@ -88,7 +86,7 @@ export function PlayerControls({
             max={100}
             step={1}
             value={[state.mute ? 0 : Math.min(state.volume, 100)]}
-            onValueChange={([value]) => void actions.setVolume(value)}
+            onValueChange={([value]) => void actions({ type: "set_volume", value: value })}
           />
         </div>
         <div className="flex items-center gap-1 max-[700px]:gap-0">
@@ -97,7 +95,7 @@ export function PlayerControls({
             className="max-[700px]:hidden"
             label="Previous"
             shortcut="P"
-            onClick={() => void actions.previous()}
+            onClick={() => void actions({ type: "previous" })}
           >
             <SkipBack />
           </IconButton>
@@ -106,7 +104,7 @@ export function PlayerControls({
             className="max-[700px]:hidden"
             label="Back 10 seconds"
             shortcut="J"
-            onClick={() => void actions.seekBy(-10)}
+            onClick={() => void actions({ type: "seek_by", delta: -10 })}
           >
             <RotateCcw />
           </IconButton>
@@ -116,7 +114,7 @@ export function PlayerControls({
             label={state.pause ? "Play" : "Pause"}
             shortcut="Space"
             disabled={state["idle-active"]}
-            onClick={() => void actions.togglePause()}
+            onClick={() => void actions({ type: "toggle_pause" })}
           >
             {state.pause ? (
               <Play className="size-[22px]" />
@@ -129,7 +127,7 @@ export function PlayerControls({
             className="max-[700px]:hidden"
             label="Forward 10 seconds"
             shortcut="L"
-            onClick={() => void actions.seekBy(10)}
+            onClick={() => void actions({ type: "seek_by", delta: 10 })}
           >
             <RotateCw />
           </IconButton>
@@ -139,7 +137,7 @@ export function PlayerControls({
             label="Next"
             shortcut="N"
             disabled={last && !repeats(state["loop-playlist"])}
-            onClick={() => void actions.command("playlist-next")}
+            onClick={() => void actions({ type: "next" })}
           >
             <SkipForward />
           </IconButton>
@@ -160,7 +158,7 @@ export function PlayerControls({
             <DropdownMenuContent side="top" align="end">
               <DropdownMenuRadioGroup
                 value={String(state.speed)}
-                onValueChange={(value) => void actions.setSpeed(Number(value))}
+                onValueChange={(value) => void actions({ type: "set_speed", value: Number(value) })}
               >
                 {speeds.map((speed) => (
                   <DropdownMenuRadioItem key={speed} value={String(speed)}>
@@ -225,11 +223,10 @@ export function PlayerControls({
             value={[Math.min(time, state.duration || 1)]}
             onValueChange={([value]) => {
               setScrub(value);
-              void actions.seek(value / state.duration, false);
+              void actions({ type: "seek", fraction: value / state.duration, exact: false });
             }}
             onValueCommit={([value]) => {
-              void actions
-                .seek(value / state.duration, true)
+              void actions({ type: "seek", fraction: value / state.duration, exact: true })
                 .then(() => setScrub(null));
             }}
           />
@@ -273,10 +270,7 @@ export function PlayerControls({
           size="xs"
           aria-label="Toggle remaining time"
           onClick={() =>
-            setRemaining((value) => {
-              localStorage.setItem("remaining", value ? "0" : "1");
-              return !value;
-            })
+            void actions({ type: "toggle_remaining" })
           }
         >
           {remaining
