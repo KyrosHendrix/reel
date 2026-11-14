@@ -67,7 +67,7 @@ export function TrackMenu({
           <DropdownMenuRadioGroup
             value={String(subs.find((t) => t.selected)?.id ?? "no")}
             onValueChange={(id) =>
-              void actions.property("sid", id === "no" ? id : Number(id))
+              void actions({ type: "select_track", track_type: "sub", id: id === "no" ? null : Number(id) })
             }
           >
             <DropdownMenuRadioItem value="no">Off</DropdownMenuRadioItem>
@@ -78,7 +78,7 @@ export function TrackMenu({
             ))}
           </DropdownMenuRadioGroup>
           <DropdownMenuItem
-            onSelect={() => void actions.openFiles(false, true)}
+            onSelect={() => void actions({ type: "open_files", append: false, subtitles: true })}
           >
             Add subtitle file…
           </DropdownMenuItem>
@@ -96,7 +96,7 @@ export function TrackMenu({
               <DropdownMenuLabel>Audio</DropdownMenuLabel>
               <DropdownMenuRadioGroup
                 value={String(audio.find((t) => t.selected)?.id ?? "")}
-                onValueChange={(id) => void actions.property("aid", Number(id))}
+                onValueChange={(id) => void actions({ type: "select_track", track_type: "audio", id: Number(id) })}
               >
                 {audio.map((t) => (
                   <DropdownMenuRadioItem key={t.id} value={String(t.id)}>
@@ -110,7 +110,7 @@ export function TrackMenu({
       </DropdownMenu>
       <SubtitleAppearance
         value={subtitleAppearance}
-        onChange={actions.setSubtitleAppearance}
+        onChange={(value) => void actions({ type: "set_subtitle_appearance", value })}
         onClose={() => trigger.current?.focus()}
       />
     </Popover>

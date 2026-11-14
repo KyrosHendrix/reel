@@ -27,7 +27,7 @@ export function PlayerQueue({
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => void actions.cycleRepeat()}
+          onClick={() => void actions({ type: "cycle_repeat" })}
         >
           {repeats(state["loop-file"])
             ? "Repeat one"
@@ -38,7 +38,7 @@ export function PlayerQueue({
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => void actions.openFiles(true)}
+          onClick={() => void actions({ type: "open_files", append: true, subtitles: false })}
         >
           Add
         </Button>
@@ -54,13 +54,13 @@ export function PlayerQueue({
               <Button
                 className="block min-w-0 flex-1 truncate text-left"
                 variant="ghost"
-                onClick={() => void actions.property("playlist-pos", index)}
+                onClick={() => void actions({ type: "select_queue", index })}
               >
                 {entry.title || fileName(entry.filename)}
               </Button>
               <IconButton
                 label={`Remove ${entry.title || fileName(entry.filename)} from queue`}
-                onClick={() => void actions.command("playlist-remove", index)}
+                onClick={() => void actions({ type: "remove_queue", index })}
               >
                 <X />
               </IconButton>

@@ -42,23 +42,6 @@ export const playerSchema = z.object({
     .catch(null),
 });
 export type PlayerState = z.infer<typeof playerSchema>;
-export const mpvEventSchema = z.object({
-  event: z.string(),
-  name: z.string().optional(),
-  data: z.unknown().optional(),
-  reason: z.string().optional(),
-});
-
-export function applyProperty(
-  state: PlayerState,
-  name: string,
-  value: unknown,
-): PlayerState {
-  const key = playerSchema.keyof().safeParse(name);
-  if (!key.success) return state;
-  return { ...state, [key.data]: playerSchema.shape[key.data].parse(value) };
-}
-
 export function clock(seconds: number): string {
   const t = Math.max(0, Math.floor(seconds || 0));
   const h = Math.floor(t / 3600);
@@ -94,48 +77,4 @@ export function repeats(value: PlayerState["loop-file"]): boolean {
   return Boolean(value) && value !== "no";
 }
 
-export function shouldRemember(state: PlayerState): boolean {
-  return (
-    state.duration >= 120 &&
-    state["time-pos"] >= 10 &&
-    state["time-pos"] <= state.duration - 10
-  );
-}
-
 export const speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
-export const subtitleExtensions = [
-  "srt",
-  "ass",
-  "ssa",
-  "vtt",
-  "sub",
-  "sup",
-  "idx",
-];
-export const mediaFilters = [
-  {
-    name: "Media",
-    extensions: [
-      "mp4",
-      "mkv",
-      "webm",
-      "mov",
-      "avi",
-      "m4v",
-      "ts",
-      "flv",
-      "wmv",
-      "mpg",
-      "mpeg",
-      "mp3",
-      "flac",
-      "m4a",
-      "ogg",
-      "opus",
-      "wav",
-      "aac",
-      "wma",
-    ],
-  },
-  { name: "All files", extensions: ["*"] },
-];

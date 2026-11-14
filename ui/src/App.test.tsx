@@ -1,389 +1,194 @@
 // @vitest-environment jsdom
 import { StrictMode } from "react";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import {
-  defaultSubtitleAppearance,
-  subtitleAppearanceKey,
-  subtitleProperties,
-} from "@/lib/subtitle-appearance";
+import { defaultSubtitleAppearance } from "@/lib/subtitle-appearance";
+import { initialView, viewSchema } from "@/lib/player-api";
 
 const native = vi.hoisted(() => ({
-  invoke:
-    vi.fn<(name: string, args?: { command: unknown[] }) => Promise<unknown>>(),
-  open: vi.fn<() => Promise<string[] | null>>(),
+  invoke: vi.fn<(name: string, args?: unknown) => Promise<unknown>>(),
   listeners: new Map<string, Set<(event: { payload: unknown }) => void>>(),
   window: {
-    setTitle: vi.fn(async () => {}),
-    setFullscreen: vi.fn(async () => {}),
-    setAlwaysOnTop: vi.fn(async () => {}),
-    isMaximized: vi.fn(async () => false),
-    setSize: vi.fn(async () => {}),
-    startDragging: vi.fn(async () => {}),
-    minimize: vi.fn(async () => {}),
-    toggleMaximize: vi.fn(async () => {}),
-    close: vi.fn(async () => {}),
+    setTitle: vi.fn(async () => {}), setFullscreen: vi.fn(async () => {}),
+    setAlwaysOnTop: vi.fn(async () => {}), isMaximized: vi.fn(async () => false),
+    setSize: vi.fn(async () => {}), startDragging: vi.fn(async () => {}),
+    minimize: vi.fn(async () => {}), toggleMaximize: vi.fn(async () => {}), close: vi.fn(async () => {}),
   },
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: native.invoke }));
-vi.mock("@tauri-apps/api/window", () => ({
-  getCurrentWindow: () => native.window,
-}));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: native.open }));
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => native.window }));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: async (
-    name: string,
-    handler: (event: { payload: unknown }) => void,
-  ) => {
+  listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
     const handlers = native.listeners.get(name) ?? new Set();
-    handlers.add(handler);
-    native.listeners.set(name, handlers);
+    handlers.add(handler); native.listeners.set(name, handlers);
     return () => handlers.delete(handler);
   },
 }));
 
+let view = structuredClone(initialView);
 function emit(name: string, payload: unknown): void {
-  act(() => {
-    native.listeners.get(name)?.forEach((handler) => handler({ payload }));
-  });
+  act(() => native.listeners.get(name)?.forEach((handler) => handler({ payload })));
 }
 function property(name: string, data: unknown): void {
-  emit("mpv", { event: "property-change", name, data });
+  view = viewSchema.parse({ ...view, revision: view.revision + 1, state: { ...view.state, [name]: data } });
+  emit("player-state", view);
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  native.listeners.clear();
-  localStorage.clear();
-  native.invoke.mockImplementation(async (name) =>
-    name === "snapshot"
-      ? {
-          path: "C:\\film.mkv",
-          "media-title": "Test film",
-          duration: 3600,
-          "time-pos": 600,
-          pause: true,
-          "idle-active": false,
-          "track-list": [{ id: 1, type: "video" }],
-          playlist: [{ id: 5, filename: "C:\\film.mkv", current: true }],
-        }
-      : name === "initial_files"
-        ? []
-        : null,
-  );
-  native.open.mockResolvedValue(null);
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
+  vi.clearAllMocks(); native.listeners.clear(); localStorage.clear();
+  view = viewSchema.parse({
+    revision: 1,
+    preferences: initialView.preferences,
+    state: {
+      path: "C:\\film.mkv", "media-title": "Test film", duration: 3600, "time-pos": 600,
+      pause: true, "idle-active": false, "track-list": [{ id: 1, type: "video" }],
+      playlist: [{ id: 5, filename: "C:\\film.mkv", current: true }],
     },
-  );
+  });
+  native.invoke.mockImplementation(async () => structuredClone(view));
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
 });
-afterEach(() => {
-  cleanup();
-  vi.unstubAllGlobals();
-});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-describe("React player with the Tauri IPC boundary", () => {
-  it("changes every subtitle style through the dialog, sends mpv properties, and resets defaults", async () => {
-    render(<App />);
-    await screen.findByText("Test film");
-    await userEvent.click(
-      screen.getByRole("button", { name: "Subtitles and audio" }),
-    );
-    await userEvent.click(
-      screen.getByRole("menuitem", { name: "Appearance…" }),
-    );
-    const dialog = await screen.findByRole("dialog", {
-      name: "Subtitle appearance",
-    });
-    await userEvent.click(
-      screen.getByRole("button", { name: "Font Segoe UI Semibold" }),
-    );
-    await userEvent.click(
-      screen.getByRole("menuitemradio", { name: "Consolas" }),
-    );
-    const size = screen.getByRole("slider", { name: "Text size" });
-    size.focus();
-    fireEvent.keyDown(size, { key: "End" });
-    const outline = screen.getByRole("slider", { name: "Outline thickness" });
-    outline.focus();
-    fireEvent.keyDown(outline, { key: "Home" });
-    const position = screen.getByRole("slider", { name: "Vertical position" });
-    position.focus();
-    fireEvent.keyDown(position, { key: "Home" });
-    fireEvent.keyDown(position, { key: "ArrowRight" });
-    await userEvent.click(
-      screen.getByRole("button", { name: "Text color: Yellow" }),
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Outline color: White" }),
-    );
-    const appearance = {
-      font: "Consolas",
-      size: 72,
-      color: "#FFE066",
-      outlineColor: "#FFFFFF",
-      outlineSize: 0,
-      position: 1,
-    } satisfies typeof defaultSubtitleAppearance;
-    await waitFor(() => {
-      for (const [name, value] of Object.entries(
-        subtitleProperties(appearance),
-      )) {
-        expect(native.invoke).toHaveBeenCalledWith("mpv", {
-          command: ["set_property", name, value],
-        });
-      }
-    });
-    expect(
-      JSON.parse(localStorage.getItem(subtitleAppearanceKey) ?? "null"),
-    ).toEqual(appearance);
-    const before = native.invoke.mock.calls.length;
-    fireEvent.keyDown(dialog, { key: "j" });
-    expect(native.invoke.mock.calls.length).toBe(before);
-    await userEvent.click(
-      screen.getByRole("button", { name: "Reset to defaults" }),
-    );
-    await waitFor(() =>
-      expect(localStorage.getItem(subtitleAppearanceKey)).toBe(
-        JSON.stringify(defaultSubtitleAppearance),
-      ),
-    );
-    await waitFor(() =>
-      expect(native.invoke).toHaveBeenLastCalledWith("mpv", {
-        command: ["set_property", "sub-pos", 100],
-      }),
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Close subtitle appearance" }),
-    );
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  });
-
-  it("restores saved subtitle preferences at startup and after switching media", async () => {
-    const appearance = {
-      ...defaultSubtitleAppearance,
-      size: 60,
-      color: "#FFE066",
-      position: 80,
-    } satisfies typeof defaultSubtitleAppearance;
-    localStorage.setItem(subtitleAppearanceKey, JSON.stringify(appearance));
-    const view = render(<App />);
-    await screen.findByText("Test film");
-    await waitFor(() =>
-      expect(native.invoke).toHaveBeenCalledWith("mpv", {
-        command: ["set_property", "sub-pos", 80],
-      }),
-    );
-    native.invoke.mockClear();
-    property("path", "C:\\other.mkv");
-    await waitFor(() => {
-      for (const [name, value] of Object.entries(
-        subtitleProperties(appearance),
-      )) {
-        expect(native.invoke).toHaveBeenCalledWith("mpv", {
-          command: ["set_property", name, value],
-        });
-      }
-    });
-    view.unmount();
-    native.invoke.mockClear();
-    render(<App />);
-    await waitFor(() =>
-      expect(native.invoke).toHaveBeenCalledWith("mpv", {
-        command: ["set_property", "sub-font-size", 60],
-      }),
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Subtitles and audio" }),
-    );
-    await userEvent.click(
-      screen.getByRole("menuitem", { name: "Appearance…" }),
-    );
-    expect(
-      screen
-        .getByRole("slider", { name: "Text size" })
-        .getAttribute("aria-valuenow"),
-    ).toBe("60");
-  });
-
-  it.each(["invalid JSON", '{"size":-1}', '{"color":"not-a-color"}'])(
-    "falls back safely for invalid subtitle preferences: %s",
-    async (stored) => {
-      localStorage.setItem(subtitleAppearanceKey, stored);
-      render(<App />);
-      await waitFor(() =>
-        expect(native.invoke).toHaveBeenCalledWith("mpv", {
-          command: ["set_property", "sub-font-size", 42],
-        }),
-      );
-    },
-  );
-
-  it("reports a rejected subtitle property instead of silently claiming it applied", async () => {
-    const original = native.invoke.getMockImplementation();
-    native.invoke.mockImplementation(async (name, args) => {
-      if (args?.command[1] === "sub-font-size") throw new Error("rejected");
-      return original?.(name, args);
-    });
-    render(<App />);
-    await waitFor(() =>
-      expect(screen.getByRole("status").textContent).toBe(
-        "Could not apply subtitle appearance",
-      ),
-    );
-  });
-
-  it("hydrates, reacts to mpv events, and sends playback and fullscreen commands", async () => {
-    render(<App />);
-    await screen.findByText("Test film");
+describe("React presentation with the Rust player boundary", () => {
+  it("hydrates, sends semantic playback actions, and reflects native state", async () => {
+    render(<App />); await screen.findByText("Test film");
     await userEvent.click(screen.getByRole("button", { name: "Play" }));
-    expect(native.invoke).toHaveBeenCalledWith("mpv", {
-      command: ["set_property", "pause", false],
-    });
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "toggle_pause" } });
     property("pause", false);
     expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
     fireEvent.keyDown(document.body, { key: "j" });
-    expect(native.invoke).toHaveBeenCalledWith("mpv", {
-      command: ["seek", -10, "relative+exact"],
-    });
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "seek_by", delta: -10 } });
     fireEvent.keyDown(document.body, { key: "f" });
-    await waitFor(() =>
-      expect(native.window.setFullscreen).toHaveBeenCalledWith(true),
-    );
-    property("media-title", "New film");
-    expect(screen.getByText("New film")).toBeTruthy();
+    await waitFor(() => expect(native.window.setFullscreen).toHaveBeenCalledWith(true));
+    property("media-title", "New film"); expect(screen.getByText("New film")).toBeTruthy();
   });
-  it("opens media, saves resume position, appends queue files, and loads subtitles", async () => {
-    render(<App />);
-    await screen.findByText("Test film");
-    native.open.mockResolvedValueOnce(["C:\\next.mkv", "C:\\next.srt"]);
+  it("opens the native picker and sends queue actions", async () => {
+    render(<App />); await screen.findByText("Test film");
     fireEvent.keyDown(document.body, { key: "o", ctrlKey: true });
-    await waitFor(() =>
-      expect(native.invoke).toHaveBeenCalledWith("mpv", {
-        command: ["sub-add", "C:\\next.srt", "select"],
-      }),
-    );
-    expect(native.invoke).toHaveBeenCalledWith("mpv", {
-      command: ["write-watch-later-config"],
-    });
-    expect(native.invoke).toHaveBeenCalledWith("mpv", {
-      command: ["loadfile", "C:\\next.mkv", "replace"],
-    });
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "open_files", append: false, subtitles: false } });
     await userEvent.click(screen.getByRole("button", { name: "Queue" }));
-    native.open.mockResolvedValueOnce(["C:\\queued.mkv"]);
     await userEvent.click(screen.getByRole("button", { name: "Add" }));
-    await waitFor(() =>
-      expect(native.invoke).toHaveBeenCalledWith("mpv", {
-        command: ["loadfile", "C:\\queued.mkv", "append-play"],
-      }),
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: /Remove film.mkv/ }),
-    );
-    expect(native.invoke).toHaveBeenCalledWith("mpv", {
-      command: ["playlist-remove", 0],
-    });
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "open_files", append: true, subtitles: false } });
+    await userEvent.click(screen.getByRole("button", { name: /Remove film.mkv/ }));
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "remove_queue", index: 0 } });
   });
-  it("uses shadcn menus and dialogs without leaking global shortcuts into them", async () => {
-    render(<App />);
-    await screen.findByText("Test film");
-    await userEvent.click(
-      screen.getByRole("button", { name: "Playback speed" }),
-    );
+  it("keeps menu and dialog keyboard handling intact", async () => {
+    render(<App />); await screen.findByText("Test film");
+    await userEvent.click(screen.getByRole("button", { name: "Playback speed" }));
     await userEvent.click(screen.getByRole("menuitemradio", { name: "1.5×" }));
-    expect(native.invoke).toHaveBeenCalledWith("mpv", {
-      command: ["set_property", "speed", 1.5],
-    });
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "set_speed", value: 1.5 } });
     fireEvent.keyDown(document.body, { key: "?" });
     const dialog = await screen.findByRole("dialog");
     const count = native.invoke.mock.calls.length;
-    fireEvent.keyDown(dialog, { key: "j" });
-    expect(native.invoke.mock.calls.length).toBe(count);
+    fireEvent.keyDown(dialog, { key: "j" }); expect(native.invoke.mock.calls.length).toBe(count);
     fireEvent.keyDown(dialog, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
-  it("restores a saved zero volume and cleans every listener on StrictMode unmount", async () => {
-    localStorage.setItem("volume", "0");
-    const view = render(
-      <StrictMode>
-        <App />
-      </StrictMode>,
-    );
+  it("passes existing browser preferences to Rust and cleans StrictMode listeners", async () => {
+    localStorage.setItem("volume", "0"); localStorage.setItem("remaining", "1");
+    localStorage.setItem("subtitle-appearance", JSON.stringify(defaultSubtitleAppearance));
+    const rendered = render(<StrictMode><App /></StrictMode>);
     await screen.findByText("Test film");
-    await waitFor(() =>
-      expect(native.invoke).toHaveBeenCalledWith("mpv", {
-        command: ["set_property", "volume", 0],
-      }),
-    );
-    expect(native.listeners.get("mpv")?.size).toBe(1);
-    view.unmount();
-    expect(
-      [...native.listeners.values()].every((handlers) => handlers.size === 0),
-    ).toBe(true);
+    expect(native.invoke).toHaveBeenCalledWith("player_snapshot", { legacyPreferences: {
+      volume: "0", remaining: "1", subtitleAppearance: JSON.stringify(defaultSubtitleAppearance),
+    } });
+    expect(native.listeners.get("player-state")?.size).toBe(1);
+    expect(native.listeners.get("player-notice")?.size).toBe(1);
+    rendered.unmount();
+    expect([...native.listeners.values()].every((handlers) => handlers.size === 0)).toBe(true);
   });
-  it("receives native file drops and reports playback errors", async () => {
-    render(<App />);
-    await screen.findByText("Test film");
-    emit("tauri://drag-enter", {});
-    expect(screen.getByText("Drop to play")).toBeTruthy();
-    emit("tauri://drag-drop", {
-      paths: ["C:\\dropped.mkv"],
-      position: { x: 0, y: 0 },
-    });
-    await waitFor(() =>
-      expect(native.invoke).toHaveBeenCalledWith("mpv", {
-        command: ["loadfile", "C:\\dropped.mkv", "replace"],
-      }),
-    );
-    emit("mpv", { event: "end-file", reason: "error" });
-    expect(screen.getByRole("status").textContent).toBe(
-      "This file cannot be played",
-    );
+  it("routes native drops and displays native playback errors", async () => {
+    render(<App />); await screen.findByText("Test film");
+    emit("tauri://drag-enter", {}); expect(screen.getByText("Drop to play")).toBeTruthy();
+    emit("tauri://drag-drop", { paths: ["C:\\dropped.mkv"], position: { x: 0, y: 0 } });
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "open_paths", paths: ["C:\\dropped.mkv"], append: false } });
+    emit("player-notice", "This file cannot be played");
+    expect(screen.getByRole("status").textContent).toBe("This file cannot be played");
   });
-  it("gives sliders accessible names and keeps their arrow keys out of global seeking", async () => {
-    render(<App />);
-    await screen.findByText("Test film");
+  it("preserves slider accessibility and keeps arrow keys out of global seeking", async () => {
+    render(<App />); await screen.findByText("Test film");
     const volume = screen.getByRole("slider", { name: "Volume" });
-    const seek = screen.getByRole("slider", { name: "Seek" });
-    expect(seek.getAttribute("aria-valuetext")).toBe("10:00 of 1:00:00");
-    volume.focus();
-    fireEvent.keyDown(volume, { key: "ArrowLeft" });
-    await waitFor(() =>
-      expect(native.invoke).toHaveBeenCalledWith("mpv", {
-        command: ["set_property", "volume", 99],
-      }),
-    );
-    expect(native.invoke).not.toHaveBeenCalledWith("mpv", {
-      command: ["seek", -5, "relative+exact"],
-    });
+    expect(screen.getByRole("slider", { name: "Seek" }).getAttribute("aria-valuetext")).toBe("10:00 of 1:00:00");
+    volume.focus(); fireEvent.keyDown(volume, { key: "ArrowLeft" });
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "set_volume", value: 99 } });
+    expect(native.invoke).not.toHaveBeenCalledWith("player_action", { action: { type: "seek_by", delta: -5 } });
   });
-  it("keeps property events received during snapshot initialization", async () => {
-    let finishSnapshot: ((value: unknown) => void) | undefined;
-    native.invoke.mockImplementation(async (name) => {
-      if (name === "snapshot")
-        return new Promise((resolve) => {
-          finishSnapshot = resolve;
-        });
-      return name === "initial_files" ? [] : null;
-    });
-    render(<App />);
-    await waitFor(() => expect(finishSnapshot).toBeDefined());
+  it("keeps newer events when the initial snapshot arrives late", async () => {
+    let finish: ((value: unknown) => void) | undefined;
+    native.invoke.mockImplementation(async (name) => name === "player_snapshot" ? new Promise((resolve) => { finish = resolve; }) : structuredClone(view));
+    render(<App />); await waitFor(() => expect(finish).toBeDefined());
+    const stale = structuredClone(view);
     property("media-title", "Newest title");
-    await act(async () => finishSnapshot?.({ "media-title": "Stale title" }));
+    await act(async () => finish?.(stale));
+    expect(screen.getByText("Newest title")).toBeTruthy(); expect(screen.queryByText("Test film")).toBeNull();
+  });
+  it("ignores stale action responses and malformed events", async () => {
+    render(<App />); await screen.findByText("Test film");
+    const stale = structuredClone(view); property("media-title", "Newest title");
+    emit("player-state", stale); emit("player-state", { invalid: true });
     expect(screen.getByText("Newest title")).toBeTruthy();
-    expect(screen.queryByText("Stale title")).toBeNull();
+  });
+  it("does not resend subtitle layout commands for unrelated full-state updates", async () => {
+    render(<App />); await screen.findByText("Test film");
+    await waitFor(() => expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "set_subtitle_margin", value: 36 } }));
+    const before = native.invoke.mock.calls.filter(([, args]) => JSON.stringify(args).includes("set_subtitle_margin")).length;
+    property("time-pos", 601);
+    await act(async () => {});
+    expect(native.invoke.mock.calls.filter(([, args]) => JSON.stringify(args).includes("set_subtitle_margin")).length).toBe(before);
+  });
+  it("shows native subtitle preferences and sends edits through the same dialog", async () => {
+    view.preferences.subtitleAppearance.size = 60;
+    render(<App />); await screen.findByText("Test film");
+    await userEvent.click(screen.getByRole("button", { name: "Subtitles and audio" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Appearance…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Subtitle appearance" });
+    const size = screen.getByRole("slider", { name: "Text size" });
+    expect(size.getAttribute("aria-valuenow")).toBe("60");
+    size.focus(); fireEvent.keyDown(size, { key: "End" });
+    await waitFor(() => expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "set_subtitle_appearance", value: { ...defaultSubtitleAppearance, size: 72 } } }));
+    const count = native.invoke.mock.calls.length; fireEvent.keyDown(dialog, { key: "j" }); expect(native.invoke.mock.calls.length).toBe(count);
+    await userEvent.click(screen.getByRole("button", { name: "Reset to defaults" }));
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "set_subtitle_appearance", value: defaultSubtitleAppearance } });
+  });
+  it("reports command failures and keeps preferences owned by Rust", async () => {
+    render(<App />); await screen.findByText("Test film");
+    native.invoke.mockRejectedValueOnce(new Error("rejected"));
+    await userEvent.click(screen.getByRole("button", { name: "Play" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Playback command failed"));
+    expect(localStorage.length).toBe(0);
+  });
+  it("keeps rapid subtitle edits visible while Rust is still applying earlier edits", async () => {
+    render(<App />); await screen.findByText("Test film");
+    await userEvent.click(screen.getByRole("button", { name: "Subtitles and audio" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Appearance…" }));
+    const pending: ((value: unknown) => void)[] = [];
+    native.invoke.mockImplementation(async (name, args) => {
+      if (name === "player_action" && JSON.stringify(args).includes("set_subtitle_appearance"))
+        return new Promise((resolve) => pending.push(resolve));
+      return structuredClone(view);
+    });
+    const size = screen.getByRole("slider", { name: "Text size" });
+    size.focus(); fireEvent.keyDown(size, { key: "End" });
+    const outline = screen.getByRole("slider", { name: "Outline thickness" });
+    outline.focus(); fireEvent.keyDown(outline, { key: "End" });
+    expect(size.getAttribute("aria-valuenow")).toBe("72");
+    expect(outline.getAttribute("aria-valuenow")).toBe("6");
+    await waitFor(() => expect(pending.length).toBe(1));
+    property("time-pos", 602);
+    expect(size.getAttribute("aria-valuenow")).toBe("72");
+    await act(async () => pending[0](structuredClone(view)));
+    await waitFor(() => expect(pending.length).toBe(2));
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "set_subtitle_appearance", value: { ...defaultSubtitleAppearance, size: 72, outlineSize: 6 } } });
+    await act(async () => pending[1](structuredClone(view)));
+  });
+  it("uses the native remaining-time preference", async () => {
+    view.preferences.remaining = true;
+    render(<App />); await screen.findByText("Test film");
+    expect(screen.getByRole("button", { name: "Toggle remaining time" }).textContent).toBe("-50:00");
+    await userEvent.click(screen.getByRole("button", { name: "Toggle remaining time" }));
+    expect(native.invoke).toHaveBeenCalledWith("player_action", { action: { type: "toggle_remaining" } });
   });
 });
