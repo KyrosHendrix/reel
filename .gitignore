@@ -6,3 +6,4 @@ ui/target/
 crates/*/target/
 dist/
 /.agents/skills/
+/docs/spec/

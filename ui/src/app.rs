@@ -11,7 +11,7 @@ use gloo::{
 use reel_model::{Action, SubtitleAppearance, TrackType, View};
 use reel_ui::{
     accept_revision, clock, file_name, pasted_path, repeat_label, replaces_preview, shortcut,
-    Shortcut,
+    PointerWake, Shortcut,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -94,8 +94,7 @@ pub struct App {
     fullscreen: bool,
     pinned: bool,
     dropping: bool,
-    chrome: bool,
-    last_wake: f64,
+    chrome: PointerWake,
     press: Option<(i32, i32)>,
     scrub: Option<f64>,
     scrub_request: Option<u64>,
@@ -210,9 +209,10 @@ impl App {
         }
     }
 
-    fn wake(&mut self) {
-        self.chrome = true;
-        self.last_wake = now();
+    /// Refresh the wake clock. Returns whether this changed visible state
+    /// (hidden controls became shown) and therefore requires a re-render.
+    fn wake(&mut self) -> bool {
+        self.chrome.wake(now())
     }
 
     fn window_request(ctx: &Context<Self>, method: &'static str, args: Value) {
@@ -504,8 +504,7 @@ impl Component for App {
             fullscreen: false,
             pinned: false,
             dropping: false,
-            chrome: true,
-            last_wake: now(),
+            chrome: PointerWake::shown(now()),
             press: None,
             scrub: None,
             scrub_request: None,
@@ -604,16 +603,16 @@ impl Component for App {
                     );
                 }
             }
-            Msg::Wake => self.wake(),
+            Msg::Wake => return self.wake(),
             Msg::Tick => {
-                if self.chrome
+                if self.chrome.is_visible()
                     && !self.cinema
                     && !self.view.state.pause
                     && !self.view.state.idle_active
                     && !self.help
                     && self.panel.is_none()
                     && self.scrub.is_none()
-                    && now() - self.last_wake >= 2200.0
+                    && now() - self.chrome.last_wake() >= 2200.0
                     && document()
                         .query_selector(
                             "[data-player-chrome]:hover, [data-player-chrome]:focus-within",
@@ -622,7 +621,7 @@ impl Component for App {
                         .flatten()
                         .is_none()
                 {
-                    self.chrome = false;
+                    self.chrome.hide();
                 } else {
                     return false;
                 }
@@ -716,7 +715,10 @@ impl Component for App {
                 }
             }
             Msg::SurfaceMove(event) => {
-                self.wake();
+                // Visibility is refreshed by the root `onpointermove` handler
+                // (`Msg::Wake`) that this event bubbles to, so do not wake or
+                // render here. The only work left is drag initiation, which
+                // changes no rendered HTML.
                 if !self.fullscreen
                     && self.press.is_some_and(|(x, y)| {
                         f64::from(event.client_x() - x).hypot(f64::from(event.client_y() - y)) > 6.0
@@ -725,6 +727,7 @@ impl Component for App {
                     self.press = None;
                     Self::window_request(ctx, "startDragging", json!([]));
                 }
+                return false;
             }
             Msg::SurfaceClick => {
                 if self.press.take().is_some() {
@@ -760,7 +763,7 @@ impl Component for App {
             .track_list
             .iter()
             .any(|t| t.track_type == TrackType::Sub && t.selected == Some(true));
-        let margin = if self.chrome && !self.cinema && subtitles {
+        let margin = if self.chrome.is_visible() && !self.cinema && subtitles {
             let height = document()
                 .get_element_by_id("controls")
                 .and_then(|e| e.dyn_into::<HtmlElement>().ok())
@@ -792,7 +795,7 @@ impl Component for App {
             .then_some(Msg::ClosePanel)
         });
         html! {
-            <div id="app" data-chrome={if self.chrome { "shown" } else { "hidden" }} data-fullscreen={self.fullscreen.to_string()}
+            <div id="app" data-chrome={if self.chrome.is_visible() { "shown" } else { "hidden" }} data-fullscreen={self.fullscreen.to_string()}
                 onpointermove={ctx.link().callback(|_| Msg::Wake)} onpointerdown={if self.panel.is_some() { dismiss } else { ctx.link().callback(|_| Msg::Wake) }}>
                 <div id="surface" onpointerdown={ctx.link().callback(Msg::SurfaceDown)} onpointermove={ctx.link().callback(Msg::SurfaceMove)}
                     onpointercancel={ctx.link().callback(|_| Msg::SurfaceCancel)} onclick={ctx.link().callback(|_| Msg::SurfaceClick)}

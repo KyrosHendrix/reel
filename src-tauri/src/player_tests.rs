@@ -318,3 +318,265 @@ fn subtitle_margin_uses_the_integer_node_required_by_mpv() {
         vec![json!(["set_property", "sub-margin-y", 36])]
     );
 }
+
+// ---- Playback-correctness regressions (B1, B2, B3) -------------------------
+
+fn queue(current: usize, len: usize) -> Vec<QueueEntry> {
+    (0..len)
+        .map(|id| QueueEntry {
+            id: id as i64,
+            filename: format!("{id}.wav"),
+            title: None,
+            current: Some(id == current),
+        })
+        .collect()
+}
+
+fn has_command(commands: &[Value], name: &str) -> bool {
+    commands.iter().any(|command| command[0] == name)
+}
+
+#[test]
+fn b1_next_persists_resume_before_switching() {
+    let mut p = player();
+    p.state.duration = 180.0;
+    p.state.time_pos = 60.0;
+    p.dispatch(Action::Next).unwrap();
+    assert_eq!(
+        p.transport.commands,
+        vec![
+            json!(["write-watch-later-config"]),
+            json!(["playlist-next"]),
+        ]
+    );
+}
+
+#[test]
+fn b1_next_removes_stale_resume_when_position_ineligible() {
+    let mut p = player();
+    p.state.duration = 180.0;
+    p.state.time_pos = 175.0;
+    p.dispatch(Action::Next).unwrap();
+    assert_eq!(
+        p.transport.commands,
+        vec![
+            json!(["delete-watch-later-config"]),
+            json!(["playlist-next"]),
+        ]
+    );
+}
+
+#[test]
+fn b1_select_queue_persists_resume_before_switching() {
+    let mut p = player();
+    p.state.duration = 180.0;
+    p.state.time_pos = 60.0;
+    p.state.playlist = queue(0, 2);
+    p.dispatch(Action::SelectQueue { index: 1 }).unwrap();
+    assert_eq!(
+        p.transport.commands,
+        vec![
+            json!(["write-watch-later-config"]),
+            json!(["set_property", "playlist-pos", 1]),
+        ]
+    );
+}
+
+#[test]
+fn b1_select_queue_removes_stale_resume_when_position_ineligible() {
+    let mut p = player();
+    p.state.duration = 180.0;
+    p.state.time_pos = 175.0;
+    p.state.playlist = queue(0, 2);
+    p.dispatch(Action::SelectQueue { index: 1 }).unwrap();
+    assert_eq!(
+        p.transport.commands,
+        vec![
+            json!(["delete-watch-later-config"]),
+            json!(["set_property", "playlist-pos", 1]),
+        ]
+    );
+}
+
+#[test]
+fn b2_ineligible_replace_removes_stale_resume_before_loading() {
+    let mut p = player();
+    p.state.duration = 180.0;
+    p.state.time_pos = 175.0;
+    p.dispatch(Action::OpenPaths {
+        paths: vec!["next.wav".into()],
+        append: false,
+    })
+    .unwrap();
+    assert_eq!(
+        p.transport.commands,
+        vec![
+            json!(["delete-watch-later-config"]),
+            json!(["loadfile", "next.wav", "replace"]),
+            json!(["set_property", "pause", false]),
+        ]
+    );
+}
+
+#[test]
+fn b3_previous_restarts_at_first_entry_when_repeat_is_off() {
+    let mut p = player();
+    p.state.idle_active = false;
+    p.state.duration = 180.0;
+    p.state.time_pos = 2.0;
+    p.state.playlist = queue(0, 2);
+    p.state.loop_playlist = json!("no");
+    p.dispatch(Action::Previous).unwrap();
+    assert_eq!(p.transport.commands, vec![json!(["seek", 0, "absolute"])]);
+}
+
+#[test]
+fn b3_previous_wraps_at_first_entry_when_repeat_all_is_on() {
+    let mut p = player();
+    p.state.idle_active = false;
+    p.state.duration = 180.0;
+    p.state.time_pos = 2.0;
+    p.state.playlist = queue(0, 2);
+    p.state.loop_playlist = json!("inf");
+    p.dispatch(Action::Previous).unwrap();
+    assert_eq!(
+        p.transport.commands,
+        vec![
+            json!(["delete-watch-later-config"]),
+            json!(["playlist-prev"]),
+        ]
+    );
+}
+
+#[test]
+fn b3_previous_navigates_from_a_later_entry_within_three_seconds() {
+    let mut p = player();
+    p.state.idle_active = false;
+    p.state.duration = 180.0;
+    p.state.time_pos = 2.0;
+    p.state.playlist = queue(1, 2);
+    p.state.loop_playlist = json!("no");
+    p.dispatch(Action::Previous).unwrap();
+    assert_eq!(
+        p.transport.commands,
+        vec![
+            json!(["delete-watch-later-config"]),
+            json!(["playlist-prev"]),
+        ]
+    );
+}
+
+#[test]
+fn b3_previous_restarts_after_three_seconds_and_with_one_entry() {
+    let mut p = player();
+    p.state.idle_active = false;
+    p.state.duration = 180.0;
+    p.state.time_pos = 5.0;
+    p.state.playlist = queue(1, 2);
+    p.dispatch(Action::Previous).unwrap();
+    assert_eq!(p.transport.commands, vec![json!(["seek", 0, "absolute"])]);
+
+    let mut single = player();
+    single.state.duration = 180.0;
+    single.state.time_pos = 2.0;
+    single.state.playlist = queue(0, 1);
+    single.dispatch(Action::Previous).unwrap();
+    assert_eq!(
+        single.transport.commands,
+        vec![json!(["seek", 0, "absolute"])]
+    );
+}
+
+#[test]
+fn selecting_current_entry_does_not_erase_its_position() {
+    let mut p = player();
+    p.state.duration = 180.0;
+    p.state.time_pos = 175.0;
+    p.state.playlist = queue(1, 2);
+    p.dispatch(Action::SelectQueue { index: 1 }).unwrap();
+    assert!(!has_command(&p.transport.commands, "write-watch-later-config"));
+    assert!(!has_command(&p.transport.commands, "delete-watch-later-config"));
+    assert_eq!(
+        p.transport.commands,
+        vec![json!(["set_property", "playlist-pos", 1])]
+    );
+}
+
+#[test]
+fn invalid_queue_index_does_not_touch_resume_or_playback() {
+    let mut p = player();
+    p.state.duration = 180.0;
+    p.state.time_pos = 60.0;
+    p.state.playlist = queue(0, 2);
+    p.dispatch(Action::SelectQueue { index: 9 }).unwrap();
+    assert!(p.transport.commands.is_empty());
+}
+
+#[test]
+fn failed_resume_persistence_aborts_every_explicit_switch() {
+    let cases: Vec<(&str, Box<dyn FnOnce(&mut Player<RecordingMpv>)>)> = vec![
+        (
+            "write-watch-later-config",
+            Box::new(|p: &mut Player<RecordingMpv>| {
+                p.state.duration = 180.0;
+                p.state.time_pos = 60.0;
+                assert!(p.dispatch(Action::Next).is_err());
+                assert!(!has_command(&p.transport.commands, "playlist-next"));
+            }),
+        ),
+        (
+            "delete-watch-later-config",
+            Box::new(|p: &mut Player<RecordingMpv>| {
+                p.state.duration = 180.0;
+                p.state.time_pos = 175.0;
+                assert!(p
+                    .dispatch(Action::OpenPaths {
+                        paths: vec!["next.wav".into()],
+                        append: false,
+                    })
+                    .is_err());
+                assert!(!has_command(&p.transport.commands, "loadfile"));
+            }),
+        ),
+        (
+            "write-watch-later-config",
+            Box::new(|p: &mut Player<RecordingMpv>| {
+                p.state.duration = 180.0;
+                p.state.time_pos = 60.0;
+                p.state.playlist = queue(0, 2);
+                assert!(p.dispatch(Action::SelectQueue { index: 1 }).is_err());
+                assert!(!has_command(&p.transport.commands, "set_property"));
+            }),
+        ),
+        (
+            "delete-watch-later-config",
+            Box::new(|p: &mut Player<RecordingMpv>| {
+                p.state.idle_active = false;
+                p.state.duration = 180.0;
+                p.state.time_pos = 2.0;
+                p.state.playlist = queue(1, 2);
+                assert!(p.dispatch(Action::Previous).is_err());
+                assert!(!has_command(&p.transport.commands, "playlist-prev"));
+            }),
+        ),
+    ];
+
+    for (fail_command, exercise) in cases {
+        let mut p = player();
+        p.transport.fail = Some(fail_command.into());
+        exercise(&mut p);
+    }
+}
+
+#[test]
+fn revision_accessor_tracks_view_revision_without_building_a_view() {
+    let mut p = player();
+    assert_eq!(p.revision(), p.view().revision);
+    p.event(json!({"event":"property-change","name":"time-pos","data":1.0}))
+        .unwrap();
+    assert_eq!(p.revision(), 1);
+    assert_eq!(p.revision(), p.view().revision);
+    p.dispatch(Action::Next).unwrap();
+    assert_eq!(p.revision(), 2);
+    assert_eq!(p.revision(), p.view().revision);
+}
