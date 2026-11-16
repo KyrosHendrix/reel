@@ -85,6 +85,11 @@ impl<T: Transport> Player<T> {
         }
     }
 
+    /// Return the current state revision without building a `View` or cloning state.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn initialize(&mut self, files: Vec<String>) -> Result<(), String> {
         for name in OBSERVED {
             let value = self
@@ -157,6 +162,30 @@ impl<T: Transport> Player<T> {
         Ok(())
     }
 
+    /// Persist (or clear) the resume point before leaving the current media.
+    ///
+    /// This runs before the switch command so a transport failure aborts the
+    /// switch instead of silently discarding the current file.
+    fn persist_resume_before_switch(&mut self) -> Result<(), String> {
+        if should_resume(Some(self.state.time_pos), Some(self.state.duration)) {
+            self.transport.request(json!(["write-watch-later-config"]))?;
+        } else {
+            self.transport.request(json!(["delete-watch-later-config"]))?;
+        }
+        Ok(())
+    }
+
+    /// mpv marks the playing queue entry with `current`. A missing marker is
+    /// treated as the first entry so we restart instead of requesting a
+    /// predecessor that may not exist.
+    fn on_first_queue_entry(&self) -> bool {
+        self.state
+            .playlist
+            .iter()
+            .position(|entry| entry.current == Some(true))
+            .map_or(true, |index| index == 0)
+    }
+
     fn apply_appearance(&mut self) -> Result<(), String> {
         for (name, value) in self.preferences.subtitle_appearance.properties() {
             self.set(name, value)?;
@@ -201,11 +230,8 @@ impl<T: Transport> Player<T> {
                     })
                 });
                 if !media.is_empty() {
-                    if !append
-                        && should_resume(Some(self.state.time_pos), Some(self.state.duration))
-                    {
-                        self.transport
-                            .request(json!(["write-watch-later-config"]))?;
+                    if !append {
+                        self.persist_resume_before_switch()?;
                     }
                     for (index, path) in media.iter().enumerate() {
                         self.transport.request(json!([
@@ -293,15 +319,18 @@ impl<T: Transport> Player<T> {
                 }
             }
             Action::Previous => {
-                self.transport.request(
-                    if self.state.time_pos > 3.0 || self.state.playlist.len() < 2 {
-                        json!(["seek", 0, "absolute"])
-                    } else {
-                        json!(["playlist-prev"])
-                    },
-                )?;
+                let restart = self.state.time_pos > 3.0
+                    || self.state.playlist.len() < 2
+                    || (self.on_first_queue_entry() && !repeats(&self.state.loop_playlist));
+                if restart {
+                    self.transport.request(json!(["seek", 0, "absolute"]))?;
+                } else {
+                    self.persist_resume_before_switch()?;
+                    self.transport.request(json!(["playlist-prev"]))?;
+                }
             }
             Action::Next => {
+                self.persist_resume_before_switch()?;
                 self.transport.request(json!(["playlist-next"]))?;
             }
             Action::CycleRepeat => {
@@ -351,7 +380,16 @@ impl<T: Transport> Player<T> {
                 id.map_or(json!("no"), |v| json!(v)),
             )?,
             Action::SelectQueue { index } => {
-                if index < self.state.playlist.len() {
+                let valid = index < self.state.playlist.len();
+                let is_current = self
+                    .state
+                    .playlist
+                    .get(index)
+                    .is_some_and(|entry| entry.current == Some(true));
+                if valid && !is_current {
+                    self.persist_resume_before_switch()?;
+                }
+                if valid {
                     self.set("playlist-pos", json!(index))?;
                 }
             }

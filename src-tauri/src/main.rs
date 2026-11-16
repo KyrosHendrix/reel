@@ -205,26 +205,42 @@ fn run_player(
             .unwrap_or_else(|| receiver.recv_timeout(Duration::from_millis(100)));
         match work {
             Ok(Work::Snapshot(legacy, reply)) => {
-                let result = player.migrate(legacy).map(|_| player.view());
-                let _ = app.emit("player-state", player.view());
-                let _ = reply.send(result);
+                // Build the snapshot once: emit borrows it, then it moves to the reply.
+                let migrated = player.migrate(legacy);
+                let view = player.view();
+                let _ = app.emit("player-state", &view);
+                let _ = reply.send(migrated.map(|_| view));
             }
             Ok(Work::Action(action, reply)) => {
                 let (action, replies) =
                     coalesce_seek_previews(action, reply, &receiver, &mut deferred);
-                let result = player.dispatch(action).map(|notice| {
-                    if let Some(notice) = notice {
-                        let _ = app.emit("player-notice", notice);
+                let dispatched = player.dispatch(action);
+                let result = match dispatched {
+                    Ok(notice) => {
+                        if let Some(notice) = notice {
+                            let _ = app.emit("player-notice", notice);
+                        }
+                        let view = player.view();
+                        let _ = app.emit("player-state", &view);
+                        Ok(view)
                     }
-                    player.view()
-                });
-                let _ = app.emit("player-state", player.view());
-                for reply in replies {
-                    let _ = reply.send(result.clone());
+                    Err(error) => {
+                        let _ = app.emit("player-state", player.view());
+                        Err(error)
+                    }
+                };
+                // The final reply takes the owned snapshot; only earlier coalesced
+                // replies need a clone (and a lone reply needs none).
+                if let Some((last, rest)) = replies.split_last() {
+                    for reply in rest {
+                        let _ = reply.send(result.clone());
+                    }
+                    let _ = last.send(result);
                 }
             }
             Ok(Work::Event(message)) => {
-                let previous = player.view().revision;
+                // Revision checks use the accessor; no view is built just to read it.
+                let previous = player.revision();
                 match player.event(message) {
                     Ok(Some(notice)) => {
                         let _ = app.emit("player-notice", notice);
@@ -237,7 +253,7 @@ fn run_player(
                     }
                     _ => {}
                 }
-                if player.view().revision != previous {
+                if player.revision() != previous {
                     let _ = app.emit("player-state", player.view());
                 }
             }
@@ -532,5 +548,25 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert!(matches!(deferred.pop_front(), Some(Work::Event(_))));
         assert!(receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn borrowed_snapshot_serializes_identically_to_owned() {
+        let mut view = View::default();
+        view.revision = 42;
+        view.state.playlist = (0..1000)
+            .map(|id| player::QueueEntry {
+                id,
+                filename: format!("track-{id}.wav"),
+                title: None,
+                current: None,
+            })
+            .collect();
+        let owned = serde_json::to_vec(&view).unwrap();
+        let borrowed = serde_json::to_vec(&&view).unwrap();
+        assert_eq!(
+            owned, borrowed,
+            "emitting a borrowed View must not change the payload bytes"
+        );
     }
 }
