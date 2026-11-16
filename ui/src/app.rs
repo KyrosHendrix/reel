@@ -55,6 +55,7 @@ pub enum Msg {
     Drop(bool),
     Files(Vec<String>, f64),
     Queue,
+    Cinema,
     Panel(Panel),
     ClosePanel,
     FontMenu,
@@ -84,6 +85,7 @@ pub struct App {
     notice_timer: Option<Timeout>,
     message: String,
     queue: bool,
+    cinema: bool,
     panel: Option<Panel>,
     font_menu: bool,
     help: bool,
@@ -279,6 +281,20 @@ impl App {
             return;
         }
         let key = event.key();
+        if self.cinema {
+            if key == "Escape" {
+                event.prevent_default();
+                ctx.link().send_message(Msg::Cinema);
+            } else if key == "Tab" {
+                self.wake();
+            } else if shortcut(&key, event.ctrl_key()).is_some()
+                && !([" ", "Enter"].contains(&key.as_str())
+                    && within(target_element(&event).as_ref(), "#cinema-toggle"))
+            {
+                event.prevent_default();
+            }
+            return;
+        }
         if key == "Tab" {
             self.wake();
             return;
@@ -479,6 +495,7 @@ impl Component for App {
             notice_timer: None,
             message: String::new(),
             queue: false,
+            cinema: false,
             panel: None,
             font_menu: false,
             help: false,
@@ -499,6 +516,24 @@ impl Component for App {
     }
 
     fn update(&mut self, ctx: &Context<Self>, message: Msg) -> bool {
+        if self.cinema
+            && !matches!(
+                &message,
+                Msg::Snapshot(_)
+                    | Msg::Connected(_, _)
+                    | Msg::Completed(_, _)
+                    | Msg::Notice(_)
+                    | Msg::ClearNotice
+                    | Msg::Tick
+                    | Msg::Wake
+                    | Msg::WindowState(_, _)
+                    | Msg::Fit(_)
+                    | Msg::Key(_)
+                    | Msg::Cinema
+            )
+        {
+            return false;
+        }
         match message {
             Msg::Snapshot(view) => self.apply(ctx, view),
             Msg::Connected(subscriptions, view) => {
@@ -572,6 +607,7 @@ impl Component for App {
             Msg::Wake => self.wake(),
             Msg::Tick => {
                 if self.chrome
+                    && !self.cinema
                     && !self.view.state.pause
                     && !self.view.state.idle_active
                     && !self.help
@@ -599,6 +635,15 @@ impl Component for App {
                         x / window().device_pixel_ratio() >= e.get_bounding_client_rect().left()
                     });
                 self.send(ctx, Action::OpenPaths { paths, append });
+            }
+            Msg::Cinema => {
+                self.cinema = !self.cinema;
+                self.queue = false;
+                self.set_panel(None);
+                self.press = None;
+                self.hover = None;
+                self.dropping = false;
+                self.focus_after_render = Some("#cinema-toggle".into());
             }
             Msg::Queue => {
                 self.queue = !self.queue;
@@ -715,7 +760,7 @@ impl Component for App {
             .track_list
             .iter()
             .any(|t| t.track_type == TrackType::Sub && t.selected == Some(true));
-        let margin = if self.chrome && subtitles {
+        let margin = if self.chrome && !self.cinema && subtitles {
             let height = document()
                 .get_element_by_id("controls")
                 .and_then(|e| e.dyn_into::<HtmlElement>().ok())
@@ -757,8 +802,8 @@ impl Component for App {
                         <img src="logo.svg" alt="" draggable="false"/>
                         <h1>{"Drop a file to play"}</h1>
                         <p class="muted">{"Video, audio, a folder, or paste a link"}</p>
-                        <button class="primary" onclick={self.action(ctx, Action::OpenFiles { append: false, subtitles: false })}>{"Open file "}<kbd>{"Ctrl O"}</kbd></button>
-                        <button class="muted" onclick={ctx.link().callback(|_| Msg::Help(true))}>{"Press "}<kbd>{"?"}</kbd>{" for shortcuts"}</button>
+                        <button class="primary" disabled={self.cinema} onclick={self.action(ctx, Action::OpenFiles { append: false, subtitles: false })}>{"Open file "}<kbd>{"Ctrl O"}</kbd></button>
+                        <button class="muted" disabled={self.cinema} onclick={ctx.link().callback(|_| Msg::Help(true))}>{"Press "}<kbd>{"?"}</kbd>{" for shortcuts"}</button>
                     </section>
                 } else if !state.track_list.iter().any(|t| t.track_type == TrackType::Video) {
                     <section id="audio"><Icon name="music"/><p>{&state.media_title}</p></section>
@@ -768,10 +813,19 @@ impl Component for App {
                 if self.dropping { <div id="drop">{"Drop to play"}</div> }
                 <header id="topbar" data-player-chrome="" data-tauri-drag-region="">
                     <span data-tauri-drag-region="">{if state.media_title.is_empty() { "Reel" } else { &state.media_title }}</span>
+                    <div class="topbar-actions">
+                        <button id="cinema-toggle" class="icon-button" type="button"
+                            aria-label={if self.cinema { "Unlock cinema mode" } else { "Cinema mode" }}
+                            aria-pressed={self.cinema.to_string()}
+                            title={if self.cinema { "Unlock cinema mode (Esc)" } else { "Cinema mode: lock controls" }}
+                            onclick={ctx.link().callback(|_| Msg::Cinema)}>
+                            <Icon name={if self.cinema { "lock" } else { "unlock" }}/>
+                        </button>
                     <div class="window-buttons">
-                        <IconButton label="Minimize" icon="minus" onclick={ctx.link().callback(|_| Msg::Window("minimize"))}/>
-                        <IconButton label="Maximize" icon="square" onclick={ctx.link().callback(|_| Msg::Window("toggleMaximize"))}/>
-                        <IconButton label="Close" icon="x" onclick={ctx.link().callback(|_| Msg::Window("close"))}/>
+                        <IconButton label="Minimize" icon="minus" disabled={self.cinema} onclick={ctx.link().callback(|_| Msg::Window("minimize"))}/>
+                        <IconButton label="Maximize" icon="square" disabled={self.cinema} onclick={ctx.link().callback(|_| Msg::Window("toggleMaximize"))}/>
+                        <IconButton label="Close" icon="x" disabled={self.cinema} onclick={ctx.link().callback(|_| Msg::Window("close"))}/>
+                    </div>
                     </div>
                 </header>
                 if self.queue { {self.queue_view(ctx)} }
@@ -806,28 +860,28 @@ impl App {
             ))
         });
         html! {
-            <section id="controls" class="glass" data-player-chrome="" aria-label="Playback controls">
+            <section id="controls" class="glass" data-player-chrome="" aria-label="Playback controls" hidden={self.cinema}>
                 <div class="control-row">
-                    <div class="volume-controls">
+                    <fieldset class="volume-controls" disabled={self.cinema}>
                         <IconButton label={if state.mute { "Unmute" } else { "Mute" }} icon={if state.mute || state.volume == 0.0 { "mute" } else { "volume" }} onclick={self.action(ctx, Action::ToggleMute)}/>
                         <Slider label="Volume" value={if state.mute { 0.0 } else { state.volume.min(100.0) }} max={100.0} oninput={ctx.link().callback(|value| Msg::Action(Action::SetVolume { value }))}/>
-                    </div>
-                    <div class="transport-controls">
+                    </fieldset>
+                    <fieldset class="transport-controls" disabled={self.cinema}>
                         <IconButton class="wide-only" label="Previous" icon="previous" onclick={self.action(ctx, Action::Previous)}/>
                         <IconButton class="wide-only" label="Back 10 seconds" icon="back" onclick={self.action(ctx, Action::SeekBy { delta: -10.0 })}/>
                         <IconButton class="play" label={if state.pause { "Play" } else { "Pause" }} icon={if state.pause { "play" } else { "pause" }} disabled={state.idle_active} onclick={self.action(ctx, Action::TogglePause)}/>
                         <IconButton class="wide-only" label="Forward 10 seconds" icon="forward" onclick={self.action(ctx, Action::SeekBy { delta: 10.0 })}/>
                         <IconButton class="wide-only" label="Next" icon="next" disabled={last && !reel_model::repeats(&state.loop_playlist)} onclick={self.action(ctx, Action::Next)}/>
-                    </div>
-                    <div class="right-controls">
+                    </fieldset>
+                    <fieldset class="right-controls" disabled={self.cinema}>
                         <button class="icon-button" data-menu-trigger="" aria-label="Subtitles and audio" title="Subtitles and audio" aria-expanded={(self.panel == Some(Panel::Tracks) || self.panel == Some(Panel::Appearance)).to_string()}
                             onclick={ctx.link().callback(|_| Msg::Panel(Panel::Tracks))}><Icon name="captions"/></button>
                         <button data-menu-trigger="" aria-label="Playback speed" aria-expanded={(self.panel == Some(Panel::Speed)).to_string()} onclick={ctx.link().callback(|_| Msg::Panel(Panel::Speed))}>{format!("{}×", state.speed)}</button>
                         <IconButton label="Queue" icon="queue" expanded={self.queue} onclick={ctx.link().callback(|_| Msg::Queue)}/>
                         <IconButton label={if self.fullscreen { "Exit full screen" } else { "Full screen" }} icon={if self.fullscreen { "shrink" } else { "expand" }} onclick={ctx.link().callback(|_| Msg::Fullscreen)}/>
-                    </div>
+                    </fieldset>
                 </div>
-                <div class="seek-row">
+                <fieldset class="seek-row" disabled={self.cinema}>
                     <span class="time">{clock(time)}</span>
                     <div id="seek-area" onpointermove={hover} onpointerleave={ctx.link().callback(|_| Msg::Hover(None))}>
                         <div class="buffer" role="progressbar" aria-label="Buffered" aria-valuemin="0" aria-valuemax="100"
@@ -849,7 +903,7 @@ impl App {
                     <button class="time" aria-label="Toggle remaining time" onclick={self.action(ctx, Action::ToggleRemaining)}>
                         {if self.view.preferences.remaining { format!("-{}", clock(duration - time)) } else { clock(duration) }}
                     </button>
-                </div>
+                </fieldset>
             </section>
         }
     }
@@ -985,7 +1039,7 @@ impl App {
         html! {
             <dialog id="help" class="glass" ref={self.help_ref.clone()} aria-labelledby="help-title" aria-describedby="help-description"
                 onclose={ctx.link().callback(|_| Msg::Help(false))}>
-                <header><h2 id="help-title">{"Keyboard shortcuts"}</h2><IconButton label="Close shortcuts" icon="x" onclick={ctx.link().callback(|_| Msg::Help(false))}/></header>
+                <header><h2 id="help-title">{"Keyboard shortcuts"}</h2><IconButton label="Close shortcuts" icon="x" disabled={self.cinema} onclick={ctx.link().callback(|_| Msg::Help(false))}/></header>
                 <p id="help-description" class="muted">{"Control playback from your keyboard."}</p>
                 <dl>{for shortcuts.iter().map(|(label, keys)| html! { <div><dt class="muted">{label}</dt><dd><kbd>{keys}</kbd></dd></div> })}</dl>
             </dialog>
