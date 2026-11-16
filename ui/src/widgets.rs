@@ -22,6 +22,8 @@ pub fn icon(props: &IconProps) -> Html {
         "shrink" => "M3 8h5V3m8 0v5h5M8 21v-5H3m18 0h-5v5",
         "captions" => "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm6 5H7v6h3m7-6h-3v6h3",
         "music" => "M9 18V5l12-2v13M9 8l12-2M9 18a3 3 0 1 1-3-3c2 0 3 1 3 3Zm12-2a3 3 0 1 1-3-3c2 0 3 1 3 3Z",
+        "lock" => "M6 10h12v11H6ZM8 10V6a4 4 0 0 1 8 0v4m-4 5v2",
+        "unlock" => "M6 10h12v11H6ZM8 10V6a4 4 0 0 1 8 0m-4 9v2",
         "minus" => "M5 12h14",
         "square" => "M5 5h14v14H5Z",
         "x" => "m6 6 12 12M6 18 18 6",

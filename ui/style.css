@@ -37,6 +37,8 @@ kbd { border-radius: 4px; background: #ffffff12; padding: 2px 5px; font: 11px "S
 #audio p { max-width: 75%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 18px; }
 #topbar { position: absolute; inset: 0 0 auto; height: 48px; display: flex; align-items: center; justify-content: space-between; padding-left: 18px; background: linear-gradient(#0009,transparent); }
 #topbar > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.topbar-actions { display: flex; align-self: flex-start; }
+#cinema-toggle { width: 46px; height: 34px; border-radius: 0; }
 .window-buttons { display: flex; align-self: flex-start; }
 .window-buttons button { height: 34px; width: 46px; border-radius: 0; }
 .window-buttons svg { width: 12px; height: 12px; }
@@ -53,6 +55,9 @@ kbd { border-radius: 4px; background: #ffffff12; padding: 2px 5px; font: 11px "S
 @keyframes spin { to { transform: rotate(360deg); } }
 #controls { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); width: min(640px,calc(100% - 32px)); padding: 8px 12px 6px; border-radius: 16px; }
 .control-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+fieldset { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
+#cinema-toggle[aria-pressed=true] { background: #ffffff24; }
+fieldset:disabled button { opacity: .35; cursor: default; }
 .volume-controls, .right-controls { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; }
 .right-controls { justify-content: flex-end; }
 .volume-controls input { max-width: 80px; margin-left: 6px; }
