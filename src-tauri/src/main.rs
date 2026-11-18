@@ -198,6 +198,19 @@ fn run_player(
     }
     let mut deferred = VecDeque::new();
     let mut last_save = Instant::now();
+    let mut state_revision = player.revision();
+    let mut save_failed = false;
+    let mut save_preferences = |player: &mut Player<Conn>| match player.save() {
+        Ok(()) => save_failed = false,
+        Err(error) if !save_failed => {
+            save_failed = true;
+            let _ = app.emit(
+                "player-notice",
+                format!("Could not save player preferences: {error}"),
+            );
+        }
+        Err(_) => {}
+    };
     loop {
         let work = deferred
             .pop_front()
@@ -205,16 +218,23 @@ fn run_player(
             .unwrap_or_else(|| receiver.recv_timeout(Duration::from_millis(100)));
         match work {
             Ok(Work::Snapshot(legacy, reply)) => {
-                // Build the snapshot once: emit borrows it, then it moves to the reply.
-                let migrated = player.migrate(legacy);
+                if let Err(error) = player.migrate(legacy) {
+                    let _ = app.emit(
+                        "player-notice",
+                        format!("Could not import player preferences: {error}"),
+                    );
+                }
+                save_preferences(&mut player);
                 let view = player.view();
+                state_revision = view.revision;
                 let _ = app.emit("player-state", &view);
-                let _ = reply.send(migrated.map(|_| view));
+                let _ = reply.send(Ok(view));
             }
             Ok(Work::Action(action, reply)) => {
                 let (action, replies) =
                     coalesce_seek_previews(action, reply, &receiver, &mut deferred);
                 let dispatched = player.dispatch(action);
+                state_revision = player.revision();
                 let result = match dispatched {
                     Ok(notice) => {
                         if let Some(notice) = notice {
@@ -239,7 +259,11 @@ fn run_player(
                 }
             }
             Ok(Work::Event(message)) => {
-                // Revision checks use the accessor; no view is built just to read it.
+                let progress_only = message["event"] == "property-change"
+                    && matches!(
+                        message["name"].as_str(),
+                        Some("time-pos" | "demuxer-cache-time")
+                    );
                 let previous = player.revision();
                 match player.event(message) {
                     Ok(Some(notice)) => {
@@ -254,16 +278,16 @@ fn run_player(
                     _ => {}
                 }
                 if player.revision() != previous {
-                    let _ = app.emit("player-state", player.view());
+                    if progress_only {
+                        let _ = app.emit("player-progress", player.progress(state_revision));
+                    } else {
+                        state_revision = player.revision();
+                        let _ = app.emit("player-state", player.view());
+                    }
                 }
             }
             Ok(Work::Shutdown(reply)) => {
-                if let Err(error) = player.save() {
-                    let _ = app.emit(
-                        "player-notice",
-                        format!("Could not save player preferences: {error}"),
-                    );
-                }
+                save_preferences(&mut player);
                 player.shutdown();
                 let _ = reply.send(());
                 break;
@@ -272,12 +296,7 @@ fn run_player(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         if last_save.elapsed() >= Duration::from_millis(300) {
-            if let Err(error) = player.save() {
-                let _ = app.emit(
-                    "player-notice",
-                    format!("Could not save player preferences: {error}"),
-                );
-            }
+            save_preferences(&mut player);
             last_save = Instant::now();
         }
     }

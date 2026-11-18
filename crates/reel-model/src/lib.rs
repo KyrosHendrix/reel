@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -101,7 +102,7 @@ pub struct Chapter {
     pub title: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueueEntry {
     pub id: i64,
     pub filename: String,
@@ -132,7 +133,7 @@ pub struct PlayerState {
     pub speed: f64,
     pub track_list: Vec<Track>,
     pub chapter_list: Vec<Chapter>,
-    pub playlist: Vec<QueueEntry>,
+    pub playlist: Arc<[QueueEntry]>,
     pub loop_file: Value,
     pub loop_playlist: Value,
     pub seeking: bool,
@@ -155,7 +156,7 @@ impl Default for PlayerState {
             speed: 1.0,
             track_list: vec![],
             chapter_list: vec![],
-            playlist: vec![],
+            playlist: Arc::default(),
             loop_file: json!("no"),
             loop_playlist: json!("no"),
             seeking: false,
@@ -220,6 +221,25 @@ pub struct View {
     pub preferences: Preferences,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PlaybackProgress {
+    pub revision: u64,
+    pub state_revision: u64,
+    pub time_pos: f64,
+    pub demuxer_cache_time: f64,
+}
+
+impl PlaybackProgress {
+    pub fn apply_to(self, view: &mut View) -> bool {
+        if self.state_revision != view.revision || self.revision <= view.revision {
+            return false;
+        }
+        view.state.time_pos = self.time_pos;
+        view.state.demuxer_cache_time = self.demuxer_cache_time;
+        true
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -266,10 +286,10 @@ pub enum Action {
         id: Option<i64>,
     },
     SelectQueue {
-        index: usize,
+        id: i64,
     },
     RemoveQueue {
-        index: usize,
+        id: i64,
     },
     FrameStep {
         backwards: bool,
