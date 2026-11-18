@@ -1,5 +1,5 @@
 use percent_encoding::percent_decode_str;
-use reel_model::{Action, TrackType};
+use reel_model::{Action, PlaybackProgress, TrackType, View};
 use serde_json::Value;
 
 pub fn clock(seconds: f64) -> String {
@@ -104,12 +104,24 @@ pub fn replaces_preview(previous: &Action, next: &Action) -> bool {
         ) | (
             Action::SetSubtitleAppearance { .. },
             Action::SetSubtitleAppearance { .. }
-        )
+        ) | (Action::SetVolume { .. }, Action::SetVolume { .. })
     )
 }
 
 pub fn accept_revision(current: Option<u64>, next: u64) -> bool {
     current.is_none_or(|revision| next > revision)
+}
+
+pub fn record_progress(
+    latest: &mut Option<PlaybackProgress>,
+    view: Option<&mut View>,
+    progress: PlaybackProgress,
+) -> bool {
+    if !accept_revision(latest.map(|current| current.revision), progress.revision) {
+        return false;
+    }
+    *latest = Some(progress);
+    view.is_some_and(|view| progress.apply_to(view))
 }
 
 /// Pointer-driven visibility state for the playback chrome.
@@ -269,6 +281,55 @@ mod tests {
             assert!(!replaces_preview(barrier, &preview));
         }
         assert!(!replaces_preview(&commit, &commit));
+        let volume = Action::SetVolume { value: 37.0 };
+        let relative = Action::ChangeVolume { delta: 5.0 };
+        assert!(replaces_preview(
+            &volume,
+            &Action::SetVolume { value: 50.0 }
+        ));
+        for barrier in [&relative, &Action::ToggleMute, &preview] {
+            assert!(!replaces_preview(&volume, barrier));
+            assert!(!replaces_preview(barrier, &volume));
+        }
+    }
+
+    #[test]
+    fn progress_waits_for_its_snapshot_and_ignores_out_of_order_positions() {
+        let mut latest = None;
+        let mut view = View {
+            revision: 2,
+            ..View::default()
+        };
+        let progress = PlaybackProgress {
+            revision: 4,
+            state_revision: 3,
+            time_pos: 12.0,
+            demuxer_cache_time: 21.0,
+        };
+        assert!(!record_progress(&mut latest, Some(&mut view), progress));
+        assert_eq!(view.state.time_pos, 0.0);
+        view.revision = 3;
+        assert!(latest.unwrap().apply_to(&mut view));
+        assert_eq!(view.state.time_pos, 12.0);
+        assert_eq!(view.state.demuxer_cache_time, 21.0);
+
+        let newer_progress = PlaybackProgress {
+            revision: 5,
+            time_pos: 13.0,
+            ..progress
+        };
+        assert!(record_progress(
+            &mut latest,
+            Some(&mut view),
+            newer_progress
+        ));
+        assert!(!record_progress(&mut latest, Some(&mut view), progress));
+        assert_eq!(view.state.time_pos, 13.0);
+
+        view.revision = 6;
+        view.state.time_pos = 0.0;
+        assert!(!latest.unwrap().apply_to(&mut view));
+        assert_eq!(view.state.time_pos, 0.0);
     }
 
     #[test]

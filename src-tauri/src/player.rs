@@ -85,6 +85,15 @@ impl<T: Transport> Player<T> {
         }
     }
 
+    pub fn progress(&self, state_revision: u64) -> PlaybackProgress {
+        PlaybackProgress {
+            revision: self.revision,
+            state_revision,
+            time_pos: self.state.time_pos,
+            demuxer_cache_time: self.state.demuxer_cache_time,
+        }
+    }
+
     /// Return the current state revision without building a `View` or cloning state.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -129,12 +138,10 @@ impl<T: Transport> Player<T> {
         }
         self.preferences.remaining = legacy.remaining.as_deref() == Some("1");
         self.dirty = true;
-        self.save()?;
         self.migrated = true;
-        self.set("volume", json!(self.preferences.volume))?;
-        self.apply_appearance()?;
         self.revision += 1;
-        Ok(())
+        self.set("volume", json!(self.preferences.volume))?;
+        self.apply_appearance()
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -162,16 +169,30 @@ impl<T: Transport> Player<T> {
         Ok(())
     }
 
-    /// Persist (or clear) the resume point before leaving the current media.
-    ///
-    /// This runs before the switch command so a transport failure aborts the
-    /// switch instead of silently discarding the current file.
+    fn current_resume_eligibility(&mut self) -> Option<bool> {
+        let position = self
+            .transport
+            .request(json!(["get_property", "time-pos"]))
+            .ok()
+            .and_then(|value| value.as_f64())?;
+        let duration = self
+            .transport
+            .request(json!(["get_property", "duration"]))
+            .ok()
+            .and_then(|value| value.as_f64())?;
+        Some(should_resume(Some(position), Some(duration)))
+    }
+
     fn persist_resume_before_switch(&mut self) -> Result<(), String> {
-        if should_resume(Some(self.state.time_pos), Some(self.state.duration)) {
-            self.transport.request(json!(["write-watch-later-config"]))?;
+        let Some(resume) = self.current_resume_eligibility() else {
+            return Ok(());
+        };
+        let command = if resume {
+            "write-watch-later-config"
         } else {
-            self.transport.request(json!(["delete-watch-later-config"]))?;
-        }
+            "delete-watch-later-config"
+        };
+        self.transport.request(json!([command]))?;
         Ok(())
     }
 
@@ -184,6 +205,16 @@ impl<T: Transport> Player<T> {
             .iter()
             .position(|entry| entry.current == Some(true))
             .map_or(true, |index| index == 0)
+    }
+
+    fn queue_entry(&mut self, id: i64) -> Result<Option<(usize, bool)>, String> {
+        let playlist = self
+            .transport
+            .request(json!(["get_property", "playlist"]))?;
+        let entries = playlist.as_array().ok_or("Invalid mpv playlist")?;
+        Ok(entries.iter().enumerate().find_map(|(index, entry)| {
+            (entry["id"].as_i64() == Some(id)).then(|| (index, entry["current"] == true))
+        }))
     }
 
     fn apply_appearance(&mut self) -> Result<(), String> {
@@ -229,27 +260,38 @@ impl<T: Transport> Player<T> {
                         SUBTITLE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
                     })
                 });
-                if !media.is_empty() {
+                if media.is_empty() {
+                    for path in subtitles {
+                        self.transport.request(json!(["sub-add", path, "select"]))?;
+                    }
+                } else {
                     if !append {
                         self.persist_resume_before_switch()?;
                     }
+                    let subtitle_files = subtitles
+                        .iter()
+                        .map(|path| path.replace(';', r"\;"))
+                        .collect::<Vec<_>>()
+                        .join(";");
                     for (index, path) in media.iter().enumerate() {
-                        self.transport.request(json!([
-                            "loadfile",
-                            path,
-                            if index == 0 && !append {
-                                "replace"
-                            } else {
-                                "append-play"
-                            }
-                        ]))?;
+                        let mode = if index == 0 && !append {
+                            "replace"
+                        } else {
+                            "append-play"
+                        };
+                        let command = if index == 0 && !subtitle_files.is_empty() {
+                            json!(["loadfile", path, mode, -1, {
+                                "sub-files-add": subtitle_files,
+                                "sid": "auto"
+                            }])
+                        } else {
+                            json!(["loadfile", path, mode])
+                        };
+                        self.transport.request(command)?;
                     }
                     if !append {
                         self.set("pause", json!(false))?;
                     }
-                }
-                for path in subtitles {
-                    self.transport.request(json!(["sub-add", path, "select"]))?;
                 }
             }
             Action::TogglePause if !self.state.idle_active => {
@@ -379,22 +421,19 @@ impl<T: Transport> Player<T> {
                 track_property(track_type)?,
                 id.map_or(json!("no"), |v| json!(v)),
             )?,
-            Action::SelectQueue { index } => {
-                let valid = index < self.state.playlist.len();
-                let is_current = self
-                    .state
-                    .playlist
-                    .get(index)
-                    .is_some_and(|entry| entry.current == Some(true));
-                if valid && !is_current {
-                    self.persist_resume_before_switch()?;
-                }
-                if valid {
+            Action::SelectQueue { id } => {
+                if let Some((index, is_current)) = self.queue_entry(id)? {
+                    if !is_current {
+                        self.persist_resume_before_switch()?;
+                    }
                     self.set("playlist-pos", json!(index))?;
                 }
             }
-            Action::RemoveQueue { index } => {
-                if index < self.state.playlist.len() {
+            Action::RemoveQueue { id } => {
+                if let Some((index, is_current)) = self.queue_entry(id)? {
+                    if is_current {
+                        self.persist_resume_before_switch()?;
+                    }
                     self.transport.request(json!(["playlist-remove", index]))?;
                 }
             }
@@ -448,7 +487,9 @@ impl<T: Transport> Player<T> {
 
     fn volume(&mut self, value: f64) -> Result<(), String> {
         let volume = finite(value)?.round().clamp(0.0, 150.0);
-        self.set("mute", json!(false))?;
+        if self.state.mute {
+            self.set("mute", json!(false))?;
+        }
         self.set("volume", json!(volume))?;
         self.preferences.volume = volume;
         self.dirty = true;
@@ -463,23 +504,16 @@ impl<T: Transport> Player<T> {
     }
 
     pub fn shutdown(&mut self) {
-        let position = self
-            .transport
-            .request(json!(["get_property", "time-pos"]))
-            .ok()
-            .and_then(|v| v.as_f64());
-        let duration = self
-            .transport
-            .request(json!(["get_property", "duration"]))
-            .ok()
-            .and_then(|v| v.as_f64());
-        let resume = should_resume(position, duration);
-        if !resume {
+        let resume = self.current_resume_eligibility();
+        if resume == Some(false) {
             let _ = self.transport.request(json!(["delete-watch-later-config"]));
         }
-        let _ = self
-            .transport
-            .request(json!([if resume { "quit-watch-later" } else { "quit" }]));
+        let command = if resume == Some(true) {
+            "quit-watch-later"
+        } else {
+            "quit"
+        };
+        let _ = self.transport.request(json!([command]));
     }
 }
 

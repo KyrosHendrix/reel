@@ -64,6 +64,10 @@ fieldset:disabled button { opacity: .35; cursor: default; }
 .transport-controls { display: flex; align-items: center; gap: 4px; }
 .play { width: 40px; height: 40px; border-radius: 50%; }
 .play svg { width: 22px; height: 22px; }
+#center-play { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); z-index: 10; }
+#center-play .play, #center-play .play:hover { width: 72px; height: 72px; background: none; }
+/* Shadow keeps the bare icon visible over bright frames. */
+#center-play .play svg { width: 48px; height: 48px; filter: drop-shadow(0 1px 4px #000a); }
 .seek-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; margin-top: 2px; }
 .time { min-width: 44px; min-height: 24px; padding: 0; text-align: center; font-size: 11px; letter-spacing: .02em; color: #ffffffc7; font-variant-numeric: tabular-nums; }
 #seek-area { position: relative; flex: 1; padding: 8px 0; display: flex; align-items: center; }
