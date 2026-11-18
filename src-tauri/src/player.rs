@@ -1,3 +1,4 @@
+use queue::{write_json, QueueStore};
 pub use reel_model::*;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -21,6 +22,11 @@ pub const OBSERVED: &[&str] = &[
     "paused-for-cache",
     "demuxer-cache-time",
     "video-params",
+    "audio-delay",
+    "sub-delay",
+    "panscan",
+    "video-aspect-override",
+    "video-rotate",
 ];
 pub const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup", "idx"];
 const SPEEDS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0];
@@ -35,6 +41,7 @@ pub struct Player<T> {
     pub preferences: Preferences,
     revision: u64,
     preferences_path: PathBuf,
+    queue: QueueStore,
     migrated: bool,
     pub dirty: bool,
 }
@@ -66,12 +73,14 @@ impl<T: Transport> Player<T> {
         } else {
             100.0
         };
+        let queue = QueueStore::read(preferences_path.with_file_name("queue.json"));
         Self {
             transport,
             state: PlayerState::default(),
             preferences,
             revision: 0,
             preferences_path,
+            queue,
             migrated,
             dirty: false,
         }
@@ -82,6 +91,7 @@ impl<T: Transport> Player<T> {
             revision: self.revision,
             state: self.state.clone(),
             preferences: self.preferences.clone(),
+            saved_playlists: self.queue.names.clone(),
         }
     }
 
@@ -109,7 +119,9 @@ impl<T: Transport> Player<T> {
         }
         self.set("volume", json!(self.preferences.volume))?;
         self.apply_appearance()?;
-        if !files.is_empty() {
+        if files.is_empty() {
+            self.restore_queue()?;
+        } else {
             self.dispatch(Action::OpenPaths {
                 paths: files,
                 append: false,
@@ -145,19 +157,16 @@ impl<T: Transport> Player<T> {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
+        let preferences = self.save_preferences();
+        let queue = self.save_queue();
+        preferences.and(queue)
+    }
+
+    fn save_preferences(&mut self) -> Result<(), String> {
         if !self.dirty {
             return Ok(());
         }
-        if let Some(parent) = self.preferences_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let temporary = self.preferences_path.with_extension("json.tmp");
-        std::fs::write(
-            &temporary,
-            serde_json::to_vec_pretty(&self.preferences).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        std::fs::rename(&temporary, &self.preferences_path).map_err(|e| e.to_string())?;
+        write_json(&self.preferences_path, &self.preferences)?;
         self.dirty = false;
         Ok(())
     }
@@ -229,6 +238,9 @@ impl<T: Transport> Player<T> {
             Some("property-change") => {
                 if let Some(name) = message["name"].as_str().filter(|n| OBSERVED.contains(n)) {
                     self.state.apply(name, message["data"].clone());
+                    if name == "playlist" && message["data"].is_array() {
+                        self.queue.observe_change();
+                    }
                     if name == "volume" && message["data"].as_f64().is_some() {
                         self.preferences.volume = self.state.volume.clamp(0.0, 150.0);
                         self.dirty = true;
@@ -236,9 +248,16 @@ impl<T: Transport> Player<T> {
                     self.revision += 1;
                 }
             }
-            Some("file-loaded") => self.apply_appearance()?,
-            Some("end-file") if message["reason"] == "error" => {
-                return Ok(Some("This file cannot be played".into()))
+            Some("start-file") => self.queue.start_file(message["playlist_entry_id"].as_i64()),
+            Some("file-loaded") => {
+                self.queue.file_loaded();
+                self.apply_appearance()?;
+            }
+            Some("end-file") => {
+                self.queue.follow_redirect(&message);
+                if message["reason"] == "error" {
+                    return Ok(Some("This file cannot be played".into()));
+                }
             }
             Some("engine-exit") => {
                 return Ok(Some("The playback engine stopped. Restart Reel.".into()))
@@ -267,6 +286,7 @@ impl<T: Transport> Player<T> {
                 } else {
                     if !append {
                         self.persist_resume_before_switch()?;
+                        self.queue.begin_replacement();
                     }
                     let subtitle_files = subtitles
                         .iter()
@@ -288,8 +308,12 @@ impl<T: Transport> Player<T> {
                             json!(["loadfile", path, mode])
                         };
                         self.transport.request(command)?;
+                        if append {
+                            self.queue.mark_edited();
+                        }
                     }
                     if !append {
+                        self.track_replacement()?;
                         self.set("pause", json!(false))?;
                     }
                 }
@@ -369,11 +393,13 @@ impl<T: Transport> Player<T> {
                 } else {
                     self.persist_resume_before_switch()?;
                     self.transport.request(json!(["playlist-prev"]))?;
+                    self.queue.observe_change();
                 }
             }
             Action::Next => {
                 self.persist_resume_before_switch()?;
                 self.transport.request(json!(["playlist-next"]))?;
+                self.queue.observe_change();
             }
             Action::CycleRepeat => {
                 let all = repeats(&self.state.loop_playlist);
@@ -427,6 +453,7 @@ impl<T: Transport> Player<T> {
                         self.persist_resume_before_switch()?;
                     }
                     self.set("playlist-pos", json!(index))?;
+                    self.queue.observe_change();
                 }
             }
             Action::RemoveQueue { id } => {
@@ -435,7 +462,16 @@ impl<T: Transport> Player<T> {
                         self.persist_resume_before_switch()?;
                     }
                     self.transport.request(json!(["playlist-remove", index]))?;
+                    self.queue.mark_edited();
                 }
+            }
+            Action::MoveQueue { id, before } => self.move_queue(id, before)?,
+            Action::RefreshPlaylists => self.queue.refresh_playlist_names()?,
+            Action::SavePlaylist { name } => self.save_playlist(name)?,
+            Action::OpenPlaylist { name } => self.open_playlist(&name)?,
+            Action::RemovePlaylist { name } => self.remove_playlist(&name)?,
+            Action::ExportPlaylist { .. } => {
+                return Err("Playlist export requires the native save dialog".into())
             }
             Action::FrameStep { backwards } => {
                 self.transport.request(json!([if backwards {
@@ -445,17 +481,38 @@ impl<T: Transport> Player<T> {
                 }]))?;
             }
             Action::ShiftSubtitles { delta } => {
-                let previous = self
+                let delay = self.adjust_delay(DelayTrack::Subtitle, Some(delta))?;
+                notice = Some(format!("Subtitle delay {delay:+.1}s"));
+            }
+            Action::AdjustDelay { track, adjustment } => {
+                let delta = match adjustment {
+                    Adjustment::Decrease => Some(-0.1),
+                    Adjustment::Increase => Some(0.1),
+                    Adjustment::Reset => None,
+                };
+                self.adjust_delay(track, delta)?;
+            }
+            Action::SetFill { fill } => self.set("panscan", json!(if fill { 1.0 } else { 0.0 }))?,
+            Action::SetAspectRatio { ratio } => {
+                self.set(
+                    "video-aspect-override",
+                    ratio.ratio().map_or(json!("no"), |value| json!(value)),
+                )?;
+                let value = self
                     .transport
-                    .request(json!(["get_property", "sub-delay"]))?
-                    .as_f64()
-                    .unwrap_or(0.0);
-                let delay = ((previous + finite(delta)?) * 10.0).round() / 10.0;
-                self.set("sub-delay", json!(delay))?;
-                notice = Some(format!(
-                    "Subtitle delay {}{delay:.1}s",
-                    if delay > 0.0 { "+" } else { "" }
-                ));
+                    .request(json!(["get_property", "video-aspect-override"]))?;
+                self.state.apply("video-aspect-override", value);
+            }
+            Action::RotateVideo { reset } => {
+                let angle = if reset {
+                    0
+                } else {
+                    let current = self
+                        .transport
+                        .request(json!(["get_property", "video-rotate"]))?;
+                    (current.as_i64().unwrap_or(0) + 90).rem_euclid(360)
+                };
+                self.set("video-rotate", json!(angle))?;
             }
             Action::Screenshot if !self.state.idle_active => {
                 self.transport.request(json!(["screenshot"]))?;
@@ -494,6 +551,26 @@ impl<T: Transport> Player<T> {
         self.preferences.volume = volume;
         self.dirty = true;
         Ok(())
+    }
+
+    fn adjust_delay(&mut self, track: DelayTrack, delta: Option<f64>) -> Result<f64, String> {
+        let property = match track {
+            DelayTrack::Audio => "audio-delay",
+            DelayTrack::Subtitle => "sub-delay",
+        };
+        let delay = if let Some(delta) = delta {
+            let previous = self
+                .transport
+                .request(json!(["get_property", property]))?
+                .as_f64()
+                .unwrap_or(0.0);
+            let value = finite(previous + finite(delta)?)?;
+            (value * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        self.set(property, json!(delay))?;
+        Ok(delay)
     }
 
     fn speed(&mut self, value: f64) -> Result<(), String> {
@@ -542,3 +619,5 @@ fn clock(seconds: f64) -> String {
 #[cfg(test)]
 #[path = "player_tests.rs"]
 mod tests;
+
+mod queue;

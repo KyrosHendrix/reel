@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,14 +42,15 @@ const popoverBounds = size.extend({
 });
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const output = path.join(root, "src-tauri/target/subtitle-proof");
+const verifyPlayerFeatures = process.argv.includes("--player-features");
+const output = path.join(root, verifyPlayerFeatures ? "src-tauri/target/player-feature-proof" : "src-tauri/target/subtitle-proof");
 await mkdir(output, { recursive: true });
 const profile = await mkdtemp(path.join(output, "profile-"));
 const executable = path.resolve(
   process.argv[2] ?? path.join(root, "src-tauri/target/debug/reel.exe"),
 );
-const media = path.join(output, "embedded-srt.mkv");
-const srt = path.join(output, "sample.srt");
+const media = path.join(verifyPlayerFeatures ? profile : output, "embedded-srt.mkv");
+const srt = path.join(verifyPlayerFeatures ? profile : output, "sample.srt");
 await writeFile(
   srt,
   "1\n00:00:00,000 --> 00:00:12,000\nReel subtitle appearance\n",
@@ -63,9 +64,10 @@ const generated = spawnSync(
     "-f",
     "lavfi",
     "-i",
-    "color=c=0x18344e:s=1280x720:r=25:d=12",
+    verifyPlayerFeatures ? "testsrc2=s=320x180:r=10:d=130" : "color=c=0x18344e:s=1280x720:r=25:d=12",
     "-i",
     srt,
+    ...(verifyPlayerFeatures ? ["-f", "lavfi", "-i", "sine=f=440:d=130", "-map", "2:a", "-c:a", "aac"] : []),
     "-map",
     "0:v",
     "-map",
@@ -146,7 +148,7 @@ function rpc<Command, Message extends { id?: number; request_id?: number }>(
 }
 
 /** Starts Reel on the sample media and connects to its webview debugger and mpv pipe. */
-async function launch() {
+async function launch(paths = [media], expected = paths[0]) {
   const server = net.createServer();
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -154,7 +156,7 @@ async function launch() {
   assert.ok(address && typeof address === "object");
   const port = address.port;
   await new Promise((resolve) => server.close(resolve));
-  const app = spawn(executable, [media], {
+  const app = spawn(executable, paths, {
     cwd: path.dirname(executable),
     windowsHide: true,
     stdio: "ignore",
@@ -241,18 +243,21 @@ async function launch() {
       return response.data;
     };
     await until(
-      async () => (await mpv("get_property", "path")) === media,
-      "frontend opens command-line MKV",
+      async () => (await mpv("get_property", "path")) === expected &&
+        Number(await mpv("get_property", "duration")) > 0,
+      "mpv loads the expected media",
     );
-    await mpv("set_property", "pause", true);
-    await mpv("seek", 1, "absolute+exact");
-    await until(
-      async () =>
-        String(await mpv("get_property", "sub-text")).includes(
-          "Reel subtitle appearance",
-        ),
-      "embedded SRT rendering",
-    );
+    if (!verifyPlayerFeatures) {
+      await mpv("set_property", "pause", true);
+      await mpv("seek", 1, "absolute+exact");
+      await until(
+        async () =>
+          String(await mpv("get_property", "sub-text")).includes(
+            "Reel subtitle appearance",
+          ),
+        "embedded SRT rendering",
+      );
+    }
     /** Clicks the centre of the first matching element with real mouse events. */
     async function click(selector: string, text?: string) {
       await delay(180);
@@ -353,7 +358,362 @@ async function close(session: Session) {
 const results: { check: string; status: "PASS"; [detail: string]: unknown }[] =
   [];
 let session: Session | undefined;
-try {
+
+function submitSaveDialog(appPid: Session["app"]["pid"], target: string) {
+  assert.ok(appPid);
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    Add-Type @'
+    using System;
+    using System.Runtime.InteropServices;
+    using System.Text;
+
+    public static class ReelSaveDialog {
+        private const uint WM_SETTEXT = 0x000C;
+        private const uint WM_GETTEXT = 0x000D;
+        private const uint WM_COMMAND = 0x0111;
+        private const int IDOK = 1;
+        private delegate bool WindowCallback(IntPtr window, IntPtr data);
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr parent, WindowCallback callback, IntPtr data);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr window, StringBuilder name, int length);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr size, StringBuilder text);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern int GetDlgCtrlID(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr window, uint message, IntPtr parameter, IntPtr sender);
+
+        public static bool SaveAs(IntPtr dialog, string filename) {
+            IntPtr edit = IntPtr.Zero;
+            IntPtr save = IntPtr.Zero;
+            EnumChildWindows(dialog, (window, unused) => {
+                var name = new StringBuilder(256);
+                GetClassName(window, name, name.Capacity);
+                if (name.ToString() == "Button" && GetDlgCtrlID(window) == IDOK) {
+                    save = window;
+                } else if (name.ToString() == "Edit") {
+                    var current = new StringBuilder(512);
+                    SendMessage(window, WM_GETTEXT, (IntPtr)current.Capacity, current);
+                    string value = current.ToString();
+                    if (value == "queue" || value == "playlist" ||
+                        value == "queue.m3u8" || value == "playlist.m3u8") edit = window;
+                }
+                return edit == IntPtr.Zero || save == IntPtr.Zero;
+            }, IntPtr.Zero);
+            return edit != IntPtr.Zero && save != IntPtr.Zero &&
+                SendMessage(edit, WM_SETTEXT, IntPtr.Zero, new StringBuilder(filename)) != IntPtr.Zero &&
+                PostMessage(GetParent(save), WM_COMMAND, (IntPtr)IDOK, save);
+        }
+    }
+'@
+    $element = [Windows.Automation.AutomationElement]
+    $id = [int]$env:REEL_VERIFY_DIALOG_PID
+    $process = [Windows.Automation.PropertyCondition]::new($element::ProcessIdProperty, $id)
+    $title = [Windows.Automation.PropertyCondition]::new($element::NameProperty, 'Export playlist')
+    $matching = [Windows.Automation.AndCondition]::new($process, $title)
+    $root = $element::RootElement
+    $children = [Windows.Automation.TreeScope]::Children
+    $descendants = [Windows.Automation.TreeScope]::Descendants
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+      $dialog = $root.FindFirst($children, $matching)
+      if ($dialog) { break }
+      foreach ($owner in $root.FindAll($children, $process)) {
+        $dialog = $owner.FindFirst($descendants, $matching)
+        if ($dialog) { break }
+      }
+      if ($dialog) { break }
+      Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (!$dialog) { throw 'Reel export dialog was not found' }
+    if (![ReelSaveDialog]::SaveAs([IntPtr]$dialog.Current.NativeWindowHandle, $env:REEL_VERIFY_DIALOG_TARGET)) {
+      throw 'Save dialog filename or Save button was not found'
+    }
+  `;
+  const response = spawnSync("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
+  ], {
+    env: { ...process.env, REEL_VERIFY_DIALOG_PID: String(appPid), REEL_VERIFY_DIALOG_TARGET: target },
+    encoding: "utf8",
+    timeout: 15000,
+    windowsHide: true,
+  });
+  assert.equal(response.status, 0, `${response.error ?? ""} ${response.stderr}`);
+}
+
+async function verifyFeatures() {
+  const second = path.join(profile, "second 媒体.mkv");
+  const missing = path.join(profile, "removed.mkv");
+  await copyFile(media, second);
+  await copyFile(media, missing);
+  const pass = (check: string, detail = {}) => {
+    results.push({ check, status: "PASS", ...detail });
+    console.log(`PASS: ${check}`);
+  };
+  const trackMenu = 'button[aria-label="Subtitles and audio"]';
+  const videoMenu = 'button[aria-label="Video adjustments"]';
+  const queueButton = 'button[aria-label="Queue"]';
+  const entries = z.array(z.object({ filename: z.string(), id: z.number(), current: z.boolean().optional() }));
+  const dimensions = z.object({
+    w: z.number(), h: z.number(), ml: z.number(), mr: z.number(), mt: z.number(), mb: z.number(),
+  });
+  let ui = await launch();
+  try {
+    const { mpv, click, key, evaluate } = ui;
+    const property = async (name: string, expected: unknown) => {
+      await until(async () => (await mpv("get_property", name)) === expected, `${name} = ${expected}`);
+    };
+    await click(trackMenu);
+    const offset = (label: string, value: string) => until(
+      () => evaluate(`document.querySelector('output[aria-label="${label}"]')?.textContent === ${JSON.stringify(value)}`),
+      `${label} reads ${value}`,
+    );
+    await click('button[aria-label="Decrease Audio delay by 100 ms"]');
+    await offset("Audio delay", "-0.100s");
+    await property("audio-delay", -0.1);
+    await click('button[aria-label="Increase Audio delay by 100 ms"]');
+    await click('button[aria-label="Increase Audio delay by 100 ms"]');
+    await offset("Audio delay", "+0.100s");
+    await click('button[aria-label="Reset Audio delay"]');
+    await offset("Audio delay", "+0.000s");
+    await property("audio-delay", 0);
+    await key("#menu button", "z", 90);
+    await offset("Subtitle delay", "-0.100s");
+    await key("#menu button", "x", 88);
+    await offset("Subtitle delay", "+0.000s");
+    await click('button[aria-label="Decrease Subtitle delay by 100 ms"]');
+    await property("sub-delay", -0.1);
+    await click('button[aria-label="Increase Subtitle delay by 100 ms"]');
+    await click('button[aria-label="Increase Subtitle delay by 100 ms"]');
+    await offset("Subtitle delay", "+0.100s");
+    await click('button[aria-label="Reset Subtitle delay"]');
+    await property("sub-delay", 0);
+    await click('#menu button[role="menuitemradio"]', "Off");
+    await until(async () => trackList.parse(await mpv("get_property", "track-list")).every((track) => track.type !== "sub" || !track.selected), "subtitles off");
+    await click(trackMenu);
+    await click('#menu button[role="menuitemradio"]', "Embedded SRT");
+    await property("sid", 1);
+    pass("Delay buttons, signed readouts, Z/X and subtitle track selection use live mpv state");
+
+    await evaluate('window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(440,280))');
+    await until(() => evaluate('innerWidth === 440 && innerHeight === 280'), "minimum player size");
+    const queueView = "#queue-view-toggle";
+    const playlistName = 'input[aria-label="Playlist name"]';
+    const focused = (selector: string) =>
+      evaluate(`document.activeElement.matches(${JSON.stringify(selector)})`);
+    await mpv("loadfile", second, "append");
+    await click(queueButton);
+    await until(() => evaluate('document.querySelectorAll("#queue li").length === 2'), "compact queue entries");
+    assert.equal(await focused(queueView), true);
+    assert.equal(await evaluate('(() => { const list = document.querySelector("#queue .queue-scroll"); list.scrollTop = list.scrollHeight; return list.scrollTop > 0; })()'), true);
+    await key(queueView, "Enter", 13);
+    await until(() => evaluate('document.querySelector("#queue h2")?.textContent === "Playlists"'), "Playlists opens");
+    assert.equal(await focused(queueView), true);
+    assert.equal(await evaluate('document.querySelector("#queue .queue-scroll").scrollTop'), 0);
+    await ui.cdp({ method: "Input.dispatchKeyEvent", params: { type: "keyDown", key: "Tab", windowsVirtualKeyCode: 9 } });
+    await ui.cdp({ method: "Input.dispatchKeyEvent", params: { type: "keyUp", key: "Tab", windowsVirtualKeyCode: 9 } });
+    assert.equal(await focused(playlistName), true);
+    await key(playlistName, "Escape", 27);
+    assert.equal(await evaluate('document.querySelector("#queue h2")?.textContent'), "Queue");
+    assert.equal(await focused(queueView), true);
+    await click(queueView);
+    await click(queueView);
+    assert.equal(await focused(queueView), true);
+    await key(queueView, "Escape", 27);
+    assert.equal(await evaluate('document.querySelector("#queue")'), null);
+    assert.equal(await focused(queueButton), true);
+    await mpv("playlist-remove", 1);
+    pass("At 440 by 280, Playlists opens by keyboard, tabs to the name field, and restores focus on Back and Escape");
+
+    const geometry = async () => dimensions.parse(await mpv("get_property", "osd-dimensions"));
+    const fits = async () => {
+      const rect = await geometry();
+      return rect.mt > 5 && rect.mb > 5 && rect;
+    };
+    const fit = await until(fits, "embedded Fit letterboxing at 440 by 280");
+    assert.ok(Number(await mpv("get_property", "wid")) > 0);
+    await click(videoMenu);
+    await click('#menu button', "Fill");
+    await property("panscan", 1);
+    const fill = await until(async () => {
+      const rect = await geometry();
+      return Math.abs(rect.mt) <= 1 && rect.ml < -10 && rect;
+    }, "embedded Fill crops the sides");
+    await click('#menu button', "Fit");
+    await until(fits, "embedded Fit restored");
+    for (const [label, ratio] of [["1:1", 1], ["4:3", 4 / 3], ["16:9", 16 / 9], ["21:9", 21 / 9]] as const) {
+      await click('#menu button', label);
+      await until(async () => {
+        const rect = await geometry();
+        return Math.abs((rect.w - rect.ml - rect.mr) / (rect.h - rect.mt - rect.mb) - ratio) < 0.025;
+      }, `${label} rendered aspect ratio`);
+      assert.equal(await evaluate(`[...document.querySelectorAll('#menu button')].find(e => e.textContent === "${label}").getAttribute('aria-checked')`), "true");
+    }
+    await click('#menu button', "Original");
+    await until(fits, "original aspect restored");
+    await click('#menu button', "Rotate 90°");
+    await property("video-rotate", 90);
+    const rotated = await until(async () => {
+      const rect = await geometry();
+      return rect.ml > 100 && rect.mr > 100 && rect;
+    }, "embedded rotated geometry");
+    await click('button[aria-label="Reset rotation"]');
+    await property("video-rotate", 0);
+    await until(fits, "embedded rotation reset");
+    await click("#cinema-toggle");
+    assert.equal(await evaluate('document.querySelector("#menu") === null && document.querySelector(\'button[aria-label="Video adjustments"]\').matches(":disabled")'), true);
+    await key("#cinema-toggle", "x", 88);
+    await property("sub-delay", 0);
+    await key("#cinema-toggle", "Escape", 27);
+    await click('button[aria-label="Full screen"]');
+    await until(() => evaluate('document.querySelector("#app").dataset.fullscreen === "true"'), "fullscreen enters");
+    await click('button[aria-label="Exit full screen"]');
+    await until(() => evaluate('document.querySelector("#app").dataset.fullscreen === "false"'), "fullscreen exits");
+    await key('[role=slider][aria-label="Seek"]', "Home", 36);
+    await until(async () => Number(await mpv("get_property", "time-pos")) < 4, "seek after video adjustments");
+    pass("Fit, Fill, aspect, and rotation change embedded mpv geometry at minimum size with Cinema, fullscreen, and seek", { fit, fill, rotated });
+
+    await evaluate('window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(900,520))');
+    await until(() => evaluate('innerWidth === 900'), "room for all queue rows");
+    const open = (...paths: string[]) => evaluate(`window.__TAURI__.core.invoke("player_action", {action:${JSON.stringify({ type: "open_paths", paths, append: true })}})`);
+    const playlist = async () => entries.parse(await mpv("get_property", "playlist"));
+    await open(missing, second, media);
+    await click(queueButton);
+    await until(() => evaluate('document.querySelectorAll("#queue li").length === 4'), "queue entries in WebView2");
+    const original = await playlist();
+    const active = original[3];
+    await evaluate('document.querySelector("#queue li:last-child .queue-title").scrollIntoView({block:"nearest"})');
+    await click('#queue li:last-child .queue-title');
+    await until(async () => (await playlist())[3].current, "select the second copy of the same path");
+    await mpv("seek", 25, "absolute+exact");
+    await mpv("set_property", "audio-delay", -0.225);
+    await mpv("set_property", "sub-delay", 0.35);
+    await click('#queue li:last-child button[aria-label$=" up"]');
+    await until(async () => (await playlist())[2].id === active.id, "move active duplicate up");
+    await key('#queue li:nth-child(3) button[aria-label$=" down"]', "Enter", 13);
+    await until(async () => (await playlist())[3].id === active.id, "move active duplicate back to end");
+    await until(() => evaluate('document.activeElement === document.querySelector("#queue li:last-child .queue-title")'), "keyboard focus follows an item moved to the queue boundary");
+    await click('#queue li:nth-child(3) button[aria-label$=" up"]');
+    const reordered = await playlist();
+    assert.deepEqual(reordered.map((entry) => entry.id), [original[0].id, original[2].id, original[1].id, active.id]);
+    assert.equal(reordered[3].current, true);
+    assert.ok(Number(await mpv("get_property", "time-pos")) >= 25);
+    await property("pause", false);
+    await click("#cinema-toggle");
+    assert.equal(await evaluate('document.querySelector("#queue") === null'), true);
+    await key("#cinema-toggle", "Escape", 27);
+    await close(ui);
+    assert.ok((await readdir(path.join(profile, "native", "mpv", "watch_later"))).length > 0);
+    const persistedQueue = path.join(profile, "native", "queue.json");
+    const beforeOffline = await readFile(persistedQueue, "utf8");
+    await unlink(missing);
+    ui = await launch([], media);
+    const restored = entries.parse(await ui.mpv("get_property", "playlist"));
+    assert.deepEqual(restored.map((entry) => entry.filename), [media, second, media]);
+    assert.equal(restored[2].current, true);
+    assert.ok(Number(await ui.mpv("get_property", "time-pos")) >= 25);
+    await ui.click(trackMenu);
+    await until(() => ui.evaluate('document.querySelector(\'output[aria-label="Audio delay"]\')?.textContent === "-0.225s" && document.querySelector(\'output[aria-label="Subtitle delay"]\')?.textContent === "+0.350s"'), "watch-later delays visible on restart");
+    assert.equal(await readFile(persistedQueue, "utf8"), beforeOffline, "opening a filtered queue must preserve its saved paths");
+    pass("Reorder preserves the active duplicate, position, and keyboard focus; launch skips offline paths and shows resumed delays");
+
+    await ui.key("#menu button", "Escape", 27);
+    await ui.click(queueButton);
+    await ui.click('button[aria-label="Export queue"]');
+    const currentExport = path.join(profile, "queue.m3u8");
+    submitSaveDialog(ui.app.pid, currentExport);
+    const expectedM3u8 = "#EXTM3U\n./embedded-srt.mkv\n./second 媒体.mkv\n./embedded-srt.mkv\n";
+    assert.equal(await until(() => readFile(currentExport, "utf8"), "queue M3U8 saved by the dialog"), expectedM3u8);
+    await ui.click("#queue header button", "Playlists");
+    await ui.click('input[aria-label="Playlist name"]');
+    await ui.cdp({ method: "Input.insertText", params: { text: "Night session" } });
+    await ui.click("#queue button", "Save queue");
+    await until(() => ui.evaluate('Boolean(document.querySelector(\'button[title="Open Night session"]\'))'), "named playlist saved");
+    await close(ui);
+    ui = await launch([second]);
+    assert.deepEqual(entries.parse(await ui.mpv("get_property", "playlist")).map((entry) => entry.filename), [second]);
+    pass("Explicit media launch takes precedence over the saved queue");
+    await ui.click(queueButton);
+    await ui.click("#queue header button", "Playlists");
+    await ui.click('button[aria-label="Export Night session"]');
+    const savedExport = path.join(profile, "saved.m3u8");
+    submitSaveDialog(ui.app.pid, savedExport);
+    assert.equal(await until(() => readFile(savedExport, "utf8"), "named M3U8 saved by the dialog"), expectedM3u8);
+    await ui.click('button[title="Open Night session"]');
+    await until(async () => {
+      const items = entries.parse(await ui.mpv("get_property", "playlist"));
+      return items.length === 3 && items[2].current;
+    }, "named playlist replaces the current queue and restores the active duplicate");
+    assert.deepEqual(entries.parse(await ui.mpv("get_property", "playlist")).map((entry) => entry.filename), [media, second, media]);
+    await ui.click("#queue header button", "Playlists");
+    const playlistsPath = path.join(profile, "native", "playlists.json");
+    const savedPlaylists = await readFile(playlistsPath, "utf8");
+    await ui.click('button[aria-label="Remove playlist Night session"]');
+    await until(() => ui.evaluate('!document.querySelector(\'button[title="Open Night session"]\')'), "playlist removed");
+    assert.deepEqual(JSON.parse(await readFile(playlistsPath, "utf8")), {});
+    assert.equal(entries.parse(await ui.mpv("get_property", "playlist"))[2].current, true);
+    await ui.mpv("loadlist", savedExport, "replace");
+    const reimported = entries.parse(await ui.mpv("get_property", "playlist"));
+    assert.deepEqual(reimported.map((entry) => path.resolve(entry.filename)), [media, second, media]);
+    pass("Named playlists survive restart, reopen and remove; both native exports preserve UTF-8, order and duplicates and mpv can reopen the M3U8");
+
+    await ui.click("#queue-view-toggle");
+    await writeFile(playlistsPath, savedPlaylists);
+    await ui.click("#queue-view-toggle");
+    await until(() => ui.evaluate('Boolean(document.querySelector(\'button[title="Open Night session"]\'))'), "reopened Playlists shows names saved on disk while Reel was open");
+    pass("Opening Playlists refreshes names from disk");
+
+    await close(ui);
+    const offline = path.join(profile, "offline.mkv");
+    const folder = path.join(profile, "fallback");
+    const child = path.join(folder, "clip.mkv");
+    await mkdir(folder);
+    await copyFile(media, child);
+    const savedPaths = JSON.stringify({ paths: [offline, folder], active: 0 });
+    const replaceWith = (file: string) => ui.evaluate(`window.__TAURI__.core.invoke("player_action", {action:${JSON.stringify({ type: "open_paths", paths: [file], append: false })}})`);
+    await writeFile(persistedQueue, savedPaths);
+    ui = await launch([], child);
+    const corrupt = path.join(profile, "bad.mkv");
+    await writeFile(corrupt, "not a video");
+    await replaceWith(corrupt);
+    await until(() => ui.evaluate('document.querySelector("#osd").textContent.includes("This file cannot be played")'), "corrupt replacement rejected");
+    await close(ui);
+    assert.equal(await readFile(persistedQueue, "utf8"), savedPaths, "folder expansion and a failed replacement must preserve the offline item");
+    await copyFile(media, offline);
+    ui = await launch([], offline);
+    pass("Folder fallback and a corrupt replacement preserve the active file for the next launch");
+
+    await close(ui);
+    await unlink(offline);
+    ui = await launch([], child);
+    const replacementFolder = path.join(profile, "replacement");
+    const replacement = path.join(replacementFolder, "good.mkv");
+    await mkdir(replacementFolder);
+    await copyFile(media, replacement);
+    await replaceWith(replacementFolder);
+    await until(async () => await ui.mpv("get_property", "path") === replacement, "valid replacement folder plays");
+    await until(async () => (await readFile(persistedQueue, "utf8")).includes("good.mkv"), "successful replacement saved");
+    assert.deepEqual(JSON.parse(await readFile(persistedQueue, "utf8")), { paths: [replacement], active: 0 });
+    pass("A confirmed replacement from an expanded folder can update the protected queue");
+
+    await writeFile(path.join(output, "results.json"), JSON.stringify({ executable, profile, results }, null, 2));
+  } catch (error) {
+    if (ui.app.exitCode === null) await ui.screenshot("failure.png").catch(() => {});
+    throw error;
+  } finally {
+    if (ui.app.exitCode === null) await close(ui);
+  }
+}
+
+if (verifyPlayerFeatures) {
+  await verifyFeatures();
+} else try {
   session = await launch();
   const { mpv, click, key, evaluate } = session;
   const tracks = trackList.parse(await mpv("get_property", "track-list"));
@@ -678,6 +1038,7 @@ try {
   await ui.key("body", "m", 77);
   await until(async () => (await ui.mpv("get_property", "mute")) === false, "unmute shortcut");
   await ui.mpv("set_property", "volume", 50);
+  await until(() => ui.evaluate('document.querySelector(\'[role=slider][aria-label="Volume"]\').value === "50"'), "volume observation reaches the slider before keyboard input");
   await ui.key('[role=slider][aria-label="Volume"]', "ArrowLeft", 37);
   await until(async () => (await ui.mpv("get_property", "volume")) === 49, "native slider keyboard change");
   assert.ok(Number(await ui.mpv("get_property", "time-pos")) >= 9.5, "volume arrows must not trigger seeking");

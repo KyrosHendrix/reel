@@ -139,6 +139,11 @@ pub struct PlayerState {
     pub seeking: bool,
     pub paused_for_cache: bool,
     pub video_params: Option<VideoParams>,
+    pub audio_delay: f64,
+    pub sub_delay: f64,
+    pub panscan: f64,
+    pub video_aspect_override: Value,
+    pub video_rotate: i32,
 }
 
 impl Default for PlayerState {
@@ -162,6 +167,11 @@ impl Default for PlayerState {
             seeking: false,
             paused_for_cache: false,
             video_params: None,
+            audio_delay: 0.0,
+            sub_delay: 0.0,
+            panscan: 0.0,
+            video_aspect_override: json!("no"),
+            video_rotate: 0,
         }
     }
 }
@@ -192,6 +202,17 @@ impl PlayerState {
             "playlist" => set!(playlist),
             "seeking" => set!(seeking),
             "paused-for-cache" => set!(paused_for_cache),
+            "audio-delay" => set!(audio_delay),
+            "sub-delay" => set!(sub_delay),
+            "panscan" => set!(panscan),
+            "video-aspect-override" => {
+                self.video_aspect_override = if value.is_null() {
+                    defaults.video_aspect_override
+                } else {
+                    value
+                };
+            }
+            "video-rotate" => set!(video_rotate),
             "loop-file" | "loop-playlist" => {
                 let value = if value.is_string() || value.is_boolean() || value.is_number() {
                     value
@@ -214,11 +235,49 @@ impl PlayerState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelayTrack {
+    Audio,
+    Subtitle,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Adjustment {
+    Decrease,
+    Increase,
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectRatio {
+    Original,
+    Square,
+    Standard,
+    Widescreen,
+    Ultrawide,
+}
+
+impl AspectRatio {
+    pub fn ratio(self) -> Option<f64> {
+        match self {
+            Self::Original => None,
+            Self::Square => Some(1.0),
+            Self::Standard => Some(4.0 / 3.0),
+            Self::Widescreen => Some(16.0 / 9.0),
+            Self::Ultrawide => Some(21.0 / 9.0),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct View {
     pub revision: u64,
     pub state: PlayerState,
     pub preferences: Preferences,
+    pub saved_playlists: Arc<[String]>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -291,11 +350,41 @@ pub enum Action {
     RemoveQueue {
         id: i64,
     },
+    MoveQueue {
+        id: i64,
+        before: Option<i64>,
+    },
+    RefreshPlaylists,
+    SavePlaylist {
+        name: String,
+    },
+    OpenPlaylist {
+        name: String,
+    },
+    RemovePlaylist {
+        name: String,
+    },
+    ExportPlaylist {
+        name: Option<String>,
+    },
     FrameStep {
         backwards: bool,
     },
     ShiftSubtitles {
         delta: f64,
+    },
+    AdjustDelay {
+        track: DelayTrack,
+        adjustment: Adjustment,
+    },
+    SetFill {
+        fill: bool,
+    },
+    SetAspectRatio {
+        ratio: AspectRatio,
+    },
+    RotateVideo {
+        reset: bool,
     },
     Screenshot,
     SetSubtitleAppearance {
