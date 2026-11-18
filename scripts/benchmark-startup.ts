@@ -149,7 +149,7 @@ async function measure(executable: string, label: string, iteration: number) {
         await delay(10);
       }
       assert.ok(ready);
-      assert.equal(await evaluate('document.querySelector("#topbar span")?.textContent.trim()'), "sample.wav");
+      assert.equal(await evaluate('document.querySelector("#audio p")?.textContent.trim()'), "sample.wav");
       if (mode === "ui") {
         domReadyMs = performance.now() - start;
         frameWaitMs = z.number().parse(await evaluate('new Promise(resolve => {const start=performance.now();requestAnimationFrame(() => requestAnimationFrame(() => resolve(performance.now()-start)))})'));

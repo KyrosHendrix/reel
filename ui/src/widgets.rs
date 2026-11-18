@@ -10,7 +10,7 @@ pub struct IconProps {
 pub fn icon(props: &IconProps) -> Html {
     let paths = match props.name.as_str() {
         "play" => "m8 5 12 7-12 7Z",
-        "pause" => "M8 5v14M16 5v14",
+        "pause" => "M7 5h3v14H7Zm7 0h3v14h-3Z",
         "previous" => "M5 5v14m14-14L9 12l10 7Z",
         "next" => "M19 5v14M5 5l10 7-10 7Z",
         "back" => "M3 10a9 9 0 1 1 2 8M3 3v7h7",
@@ -29,7 +29,14 @@ pub fn icon(props: &IconProps) -> Html {
         "x" => "m6 6 12 12M6 18 18 6",
         _ => "",
     };
-    html! { <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d={paths}/></svg> }
+    html! {
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d={paths}/>
+            if matches!(props.name.as_str(), "back" | "forward") {
+                <text x="12" y="16" text-anchor="middle" font-size="8" font-weight="700" fill="currentColor" stroke="none">{"10"}</text>
+            }
+        </svg>
+    }
 }
 
 #[derive(Properties, PartialEq)]
