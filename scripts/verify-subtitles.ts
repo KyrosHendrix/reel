@@ -492,6 +492,20 @@ try {
   );
   results.push({ check: "reset restores native defaults", status: "PASS" });
   await restarted.screenshot("appearance-compact.png");
+  const appearanceViewport = size.parse(await restarted.evaluate('({width: innerWidth, height: innerHeight})'));
+  await restarted.evaluate('window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(800, 441))');
+  await until(() => restarted.evaluate('Math.abs(innerHeight - 441) <= 1'), "short window for subtitle appearance");
+  assert.equal(await restarted.evaluate(`(() => {
+    const panel = document.querySelector("#appearance");
+    panel.scrollTop = panel.scrollHeight;
+    const footer = panel.querySelector("footer").getBoundingClientRect();
+    const scrollsToFooter = panel.scrollTop > 0 && footer.bottom <= panel.getBoundingClientRect().bottom;
+    panel.scrollTop = 0;
+    return scrollsToFooter;
+  })()`), true, "Subtitle Appearance must scroll to its footer inside a short window");
+  await restarted.evaluate(`window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(${appearanceViewport.width}, ${appearanceViewport.height}))`);
+  await until(() => restarted.evaluate(`Math.abs(innerHeight - ${appearanceViewport.height}) <= 1`), "restore window height");
+  results.push({ check: "subtitle appearance scrolls within a short window", status: "PASS" });
   await restarted.click('button[aria-label="Close subtitle appearance"]');
   await until(
     () =>
@@ -504,15 +518,43 @@ try {
     check: "closing the popover restores keyboard focus",
     status: "PASS",
   });
-  const controls = size.parse(
+  const controls = size.extend({
+    viewport: z.number(),
+    timeline: z.number(),
+    centerOffset: z.number(),
+    timelineAboveTransport: z.boolean(),
+    titleAboveTimeline: z.boolean(),
+    topBarText: z.string(),
+    topEdgeDraggable: z.boolean(),
+  }).parse(
     await restarted.evaluate(
-      '(() => { const p=document.getElementById("controls"); const r=p.getBoundingClientRect(); return {width:r.width,height:r.height}; })()',
+      `(() => {
+        const dock = document.querySelector("#controls").getBoundingClientRect();
+        const timeline = document.querySelector("#seek-area").getBoundingClientRect();
+        const play = document.querySelector(".transport-controls .play").getBoundingClientRect();
+        const title = document.querySelector("#playback-title").getBoundingClientRect();
+        return {
+          width: dock.width,
+          height: dock.height,
+          viewport: innerWidth,
+          timeline: timeline.width,
+          centerOffset: play.left + play.width / 2 - innerWidth / 2,
+          timelineAboveTransport: timeline.bottom < play.top,
+          titleAboveTimeline: title.bottom <= timeline.top && Math.abs(title.left - timeline.left) <= 1,
+          topBarText: document.querySelector("#topbar").textContent.trim(),
+          topEdgeDraggable: document.elementFromPoint(20, 16).hasAttribute("data-tauri-drag-region"),
+        };
+      })()`,
     ),
   );
-  assert.equal(controls.width, 640);
-  assert.ok(controls.height <= 84);
+  assert.ok(controls.width >= Math.min(controls.viewport * 0.9, 1120));
+  assert.ok(controls.width <= 1120 && controls.height <= 132);
+  assert.ok(Math.abs(controls.timeline - controls.width) <= 1);
+  assert.ok(Math.abs(controls.centerOffset) <= 1 && controls.timelineAboveTransport);
+  assert.ok(controls.titleAboveTimeline && controls.topEdgeDraggable);
+  assert.equal(controls.topBarText, "");
   results.push({
-    check: "playback controls fit within 640 by 84 pixels",
+    check: "video title sits above the wide timeline and the top edge remains draggable",
     status: "PASS",
     controls,
   });
@@ -593,6 +635,24 @@ try {
   await ui.mpv("set_property", "pause", true);
   await ui.key('body', "q", 81);
   await until(() => ui.evaluate('Boolean(document.querySelector("#queue"))'), "queue shortcut");
+  const seekPoint = point.parse(await ui.evaluate(`(() => {
+    const seek = document.querySelector("#seek-area").getBoundingClientRect();
+    return {x: seek.left + seek.width * 0.9, y: seek.top + seek.height / 2};
+  })()`));
+  await ui.cdp({ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", ...seekPoint } });
+  await until(() => ui.evaluate('Boolean(document.querySelector(".seek-tooltip"))'), "seek tooltip with queue open");
+  assert.equal(await ui.evaluate(`(() => {
+    const tooltip = document.querySelector(".seek-tooltip");
+    const rect = tooltip.getBoundingClientRect();
+    const queue = document.querySelector("#queue").getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + 4;
+    tooltip.style.pointerEvents = "auto";
+    const hit = tooltip.contains(document.elementFromPoint(x, y));
+    tooltip.style.removeProperty("pointer-events");
+    return hit && x > queue.left && x < queue.right && y > queue.top && y < queue.bottom;
+  })()`), true, "The seek tooltip must paint above the queue where they overlap");
+  results.push({ check: "seek tooltip stays visible with the queue open", status: "PASS" });
   const queueMedia = path.join(output, "queue-second.mkv");
   await (await import("node:fs/promises")).copyFile(media, queueMedia);
   await invoke({ type: "open_paths", paths: [queueMedia], append: true });
@@ -661,7 +721,7 @@ try {
   await ui.click('button[aria-label="Close subtitle appearance"]');
   results.push({ check: "rapid subtitle edits retain the latest draft while native replies are delayed", status: "PASS" });
 
-  const newestTitle = await ui.evaluate('document.querySelector("#topbar span").textContent');
+  const newestTitle = await ui.evaluate('document.querySelector("#playback-title").textContent');
   await ui.evaluate(`(async () => {
     const current = await window.__TAURI__.core.invoke("player_snapshot");
     const stale = structuredClone(current); stale.revision = 0; stale.state["media-title"] = "stale title";
@@ -669,7 +729,7 @@ try {
     await window.__TAURI__.event.emit("player-state", {invalid:true});
   })()`);
   await delay(150);
-  assert.equal(await ui.evaluate('document.querySelector("#topbar span").textContent'), newestTitle);
+  assert.equal(await ui.evaluate('document.querySelector("#playback-title").textContent'), newestTitle);
   await ui.evaluate('window.__TAURI__.event.emit("player-notice", "Native verification notice")');
   await until(() => ui.evaluate('document.querySelector("#osd").textContent === "Native verification notice"'), "native notice");
   results.push({ check: "stale and malformed snapshots cannot replace current state and native notices render", status: "PASS" });
@@ -687,6 +747,11 @@ try {
   await ui.key("body", "f", 70);
   await until(() => ui.evaluate('document.querySelector("#app").dataset.fullscreen === "true"'), "fullscreen entry");
   assert.equal(await ui.evaluate('window.__TAURI__.window.getCurrentWindow().isFullscreen()'), true);
+  await ui.click("#cinema-toggle");
+  await until(() => ui.evaluate('document.querySelector("#cinema-toggle").ariaPressed === "true"'), "cinema mode in fullscreen");
+  await ui.key("#cinema-toggle", "Escape", 27);
+  await until(() => ui.evaluate('document.querySelector("#cinema-toggle").ariaPressed === "false"'), "Escape unlocks cinema mode");
+  assert.equal(await ui.evaluate('window.__TAURI__.window.getCurrentWindow().isFullscreen()'), true);
   await ui.key("body", "Escape", 27);
   await until(() => ui.evaluate('document.querySelector("#app").dataset.fullscreen === "false"'), "fullscreen exit");
   await ui.key("body", "t", 84);
@@ -699,23 +764,40 @@ try {
   await delay(250);
   const compact = await ui.evaluate(`(() => {
     const controls = document.querySelector("#controls").getBoundingClientRect();
+    const transport = document.querySelector(".transport-controls").getBoundingClientRect();
+    const viewing = document.querySelector(".right-controls").getBoundingClientRect();
     return {width:innerWidth,height:innerHeight,controls:controls.toJSON(),
+      viewingClearsTransport: viewing.left >= transport.right,
       buttons:[...document.querySelectorAll("#controls button")].filter(e=>getComputedStyle(e).display !== "none").map(e=>e.getBoundingClientRect().toJSON())};
   })()`);
   const compactSchema = z.object({width:z.number(),height:z.number(),controls:z.object({left:z.number(),right:z.number(),bottom:z.number()}),
+    viewingClearsTransport: z.boolean(),
     buttons:z.array(z.object({left:z.number(),right:z.number()}))});
   const small = compactSchema.parse(compact);
   assert.ok(small.controls.left >= 0 && small.controls.right <= small.width && small.controls.bottom <= small.height);
   assert.ok(small.buttons.every(b => b.left >= 0 && b.right <= small.width));
+  assert.ok(small.viewingClearsTransport);
   await ui.screenshot("controls-small.png");
+  await until(() => ui.evaluate('document.querySelector("#osd").textContent === ""'), "transient notice clears");
+  const cinema = await readFile(path.join(root, "scripts/check-cinema.js"), "utf8");
+  const cinemaChecks = z.object({ passed: z.number().int().positive(), failed: z.literal(0) }).parse(await ui.evaluate(cinema));
+  results.push({ check: "Cinema mode is beside Full screen and stays reachable while locked", status: "PASS", ...cinemaChecks });
   await ui.evaluate('window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(1120,660))');
   await ui.evaluate('document.activeElement?.blur()');
   await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:100,y:200}});
   await ui.mpv("set_property", "pause", false);
   await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "hidden"'), "playback chrome auto-hide");
+  assert.equal(await ui.evaluate('getComputedStyle(document.querySelector("#playback-title")).visibility'), "hidden");
   await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:120,y:220}});
   await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "shown"'), "pointer wakes chrome");
   results.push({ check: "controls fit the minimum window and auto-hide wakes on pointer movement", status: "PASS" });
+
+  assert.equal(await ui.evaluate('document.querySelector("#center-play") === null'), true);
+  await ui.click('button[aria-label="Pause"]');
+  await until(() => ui.evaluate('Boolean(document.querySelector("#center-play button[aria-label=Play]"))'), "pause reveals center play button");
+  await ui.click("#center-play button");
+  await until(async () => (await ui.mpv("get_property", "pause")) === false, "center play button resumes playback");
+  results.push({ check: "playing video leaves the center clear and pausing reveals a play button", status: "PASS" });
 
   await ui.mpv("set_property", "pause", true);
   await ui.evaluate(`(async () => {

@@ -20,9 +20,12 @@
 
   check(toggle && toggle.getAttribute('aria-pressed') === 'false', 'Start with cinema mode unlocked');
   check(!document.querySelector('#queue, #menu, #appearance, dialog[open]'), 'Start with panels closed');
-  check(!toggle.closest('#controls') && toggle.closest('#topbar'), 'Cinema toggle must be outside playback controls, in the top bar');
   const rect = toggle.getBoundingClientRect();
-  check(rect.left > innerWidth / 2 && rect.bottom <= 48, 'Cinema toggle must be in the top-right corner');
+  const fullscreenButton = document.querySelector('button[aria-label="Full screen"], button[aria-label="Exit full screen"]');
+  const fullscreenRect = fullscreenButton.getBoundingClientRect();
+  check(toggle.closest('#controls') && !toggle.closest('#topbar'), 'Cinema toggle must be in the playback controls');
+  check(rect.left - fullscreenRect.right >= 0 && rect.left - fullscreenRect.right <= 8 && rect.top === fullscreenRect.top,
+    'Cinema toggle must sit next to Full screen');
   const baseline = disabled();
   queue().click();
   await frame();
@@ -31,7 +34,13 @@
   toggle.click();
   await frame();
   check(toggle.getAttribute('aria-pressed') === 'true', 'Cinema toggle enters the locked state');
-  check(document.querySelector('#controls').getClientRects().length === 0, 'Cinema mode must hide the playback bar immediately');
+  check([...document.querySelectorAll('#topbar, #playback-title, #controls fieldset')].every(el => el.getClientRects().length === 0),
+    'Cinema mode must hide the title and other playback and window controls immediately');
+  const lockedRect = toggle.getBoundingClientRect();
+  check(Math.abs(rect.left - lockedRect.left) <= 1 && Math.abs(rect.top - lockedRect.top) <= 1,
+    'The unlock button must stay in the same place');
+  check(toggle.contains(document.elementFromPoint(lockedRect.left + lockedRect.width / 2, lockedRect.top + lockedRect.height / 2)),
+    'The unlock button must stay clickable');
   check(!document.querySelector('#queue, #menu, #appearance'), 'Locking closes panels');
   check(controls().length > 10 && controls().every(el => el.matches(':disabled')), 'All other buttons and sliders must be disabled');
   check(!toggle.matches(':disabled') && document.activeElement === toggle, 'Unlock button must remain enabled and focused');
@@ -55,15 +64,10 @@
   await frame();
   check(!document.querySelector('#queue') && document.querySelector('#osd').textContent === notice, 'Locked clicks, wheel, paste, and surface gestures must not issue commands');
 
-  const fullscreen = app.dataset.fullscreen;
-  app.dataset.fullscreen = 'true';
-  check(getComputedStyle(toggle).display !== 'none' && toggle.getBoundingClientRect().width > 0, 'Fullscreen styling must not hide the unlock button');
-  app.dataset.fullscreen = fullscreen;
-
   toggle.click();
   await frame();
   check(toggle.getAttribute('aria-pressed') === 'false', 'Unlock button must exit cinema mode');
-  check(document.querySelector('#controls').getClientRects().length > 0, 'Unlocking must restore the playback bar');
+  check(document.querySelector('#seek-area').getClientRects().length > 0, 'Unlocking must restore the playback bar');
   check(JSON.stringify(disabled()) === JSON.stringify(baseline), 'Unlocking must restore the original enabled states');
   queue().click();
   await frame();
