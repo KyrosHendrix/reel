@@ -8,7 +8,10 @@ use gloo::{
     events::{EventListener, EventListenerOptions},
     timers::callback::{Interval, Timeout},
 };
-use reel_model::{Action, PlaybackProgress, QueueEntry, SubtitleAppearance, TrackType, View};
+use reel_model::{
+    Action, Adjustment, AspectRatio, DelayTrack, PlaybackProgress, QueueEntry, SubtitleAppearance,
+    TrackType, View,
+};
 use reel_ui::{
     accept_revision, clock, file_name, pasted_path, record_progress, repeat_label,
     replaces_preview, shortcut, PointerWake, Shortcut,
@@ -19,8 +22,8 @@ use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{
-    ClipboardEvent, Element, HtmlDialogElement, HtmlElement, KeyboardEvent, PointerEvent,
-    WheelEvent,
+    ClipboardEvent, Element, HtmlDialogElement, HtmlElement, HtmlInputElement, KeyboardEvent,
+    PointerEvent, WheelEvent,
 };
 use yew::prelude::*;
 
@@ -29,6 +32,7 @@ pub enum Panel {
     Tracks,
     Speed,
     Appearance,
+    Video,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +61,7 @@ pub enum Msg {
     Drop(bool),
     Files(Vec<String>, f64),
     Queue,
+    QueuePlaylists(bool),
     Cinema,
     Panel(Panel),
     ClosePanel,
@@ -89,6 +94,7 @@ pub struct App {
     notice_timer: Option<Timeout>,
     message: String,
     queue: bool,
+    queue_playlists: bool,
     cinema: bool,
     panel: Option<Panel>,
     font_menu: bool,
@@ -268,9 +274,10 @@ impl App {
         self.wake();
         self.focus_after_render = Some(
             match panel {
-                Some(Panel::Tracks | Panel::Speed) => "#menu button",
+                Some(Panel::Tracks | Panel::Speed | Panel::Video) => "#menu button:not(:disabled)",
                 Some(Panel::Appearance) => "#appearance button",
                 None if previous == Some(Panel::Speed) => "button[aria-label='Playback speed']",
+                None if previous == Some(Panel::Video) => "button[aria-label='Video adjustments']",
                 None => "button[aria-label='Subtitles and audio']",
             }
             .into(),
@@ -315,6 +322,10 @@ impl App {
                 self.set_panel(None);
             } else if self.help {
                 ctx.link().send_message(Msg::Help(false));
+            } else if self.queue_playlists {
+                self.show_queue_playlists(false);
+            } else if self.queue {
+                self.toggle_queue();
             } else if self.fullscreen {
                 ctx.link().send_message(Msg::Fullscreen);
             }
@@ -352,6 +363,15 @@ impl App {
             event.prevent_default();
             return;
         }
+        if self.panel == Some(Panel::Tracks) {
+            if let Some(Shortcut::Player(action @ Action::ShiftSubtitles { .. })) =
+                shortcut(&key, event.ctrl_key())
+            {
+                event.prevent_default();
+                self.send(ctx, action);
+                return;
+            }
+        }
         if self.help
             || self.panel.is_some()
             || within(
@@ -374,11 +394,31 @@ impl App {
                     self.send(ctx, action);
                 }
                 Shortcut::Fullscreen => ctx.link().send_message(Msg::Fullscreen),
-                Shortcut::Queue => self.queue = !self.queue,
+                Shortcut::Queue => self.toggle_queue(),
                 Shortcut::Pin => ctx.link().send_message(Msg::Pin),
                 Shortcut::Help => ctx.link().send_message(Msg::Help(true)),
             }
         }
+    }
+
+    fn toggle_queue(&mut self) {
+        self.queue = !self.queue;
+        self.queue_playlists = false;
+        self.wake();
+        self.focus_after_render = Some(
+            if self.queue {
+                "#queue-view-toggle"
+            } else {
+                "button[aria-label='Queue']"
+            }
+            .into(),
+        );
+    }
+
+    fn show_queue_playlists(&mut self, show: bool) {
+        self.queue_playlists = show;
+        self.wake();
+        self.focus_after_render = Some("#queue-view-toggle".into());
     }
 
     fn action(&self, ctx: &Context<Self>, action: Action) -> Callback<MouseEvent> {
@@ -510,6 +550,7 @@ impl Component for App {
             notice_timer: None,
             message: String::new(),
             queue: false,
+            queue_playlists: false,
             cinema: false,
             panel: None,
             font_menu: false,
@@ -666,15 +707,19 @@ impl Component for App {
             Msg::Cinema => {
                 self.cinema = !self.cinema;
                 self.queue = false;
+                self.queue_playlists = false;
                 self.set_panel(None);
                 self.press = None;
                 self.hover = None;
                 self.dropping = false;
                 self.focus_after_render = Some("#cinema-toggle".into());
             }
-            Msg::Queue => {
-                self.queue = !self.queue;
-                self.wake();
+            Msg::Queue => self.toggle_queue(),
+            Msg::QueuePlaylists(show) => {
+                self.show_queue_playlists(show);
+                if show {
+                    self.send(ctx, Action::RefreshPlaylists);
+                }
             }
             Msg::Panel(panel) => self.set_panel(if self.panel == Some(panel) {
                 None
@@ -867,7 +912,8 @@ impl Component for App {
                     </div>
                 </header>
                 if self.queue {
-                    <QueuePanel entries={state.playlist.clone()} repeat={repeat_label(&state.loop_file, &state.loop_playlist)} on_action={self.queue_action.clone()}/>
+                    <QueuePanel entries={state.playlist.clone()} saved_names={self.view.saved_playlists.clone()} repeat={repeat_label(&state.loop_file, &state.loop_playlist)}
+                        show_playlists={self.queue_playlists} on_show_playlists={ctx.link().callback(Msg::QueuePlaylists)} on_action={self.queue_action.clone()}/>
                 }
                 {self.controls_view(ctx, playback_title)}
                 if let Some(panel) = self.panel {
@@ -882,28 +928,130 @@ impl Component for App {
 #[derive(PartialEq, Properties)]
 struct QueueProps {
     entries: Arc<[QueueEntry]>,
+    saved_names: Arc<[String]>,
     repeat: &'static str,
+    show_playlists: bool,
+    on_show_playlists: Callback<bool>,
     on_action: Callback<Action>,
 }
 
 #[function_component(QueuePanel)]
 fn queue_panel(props: &QueueProps) -> Html {
+    let name_input = use_node_ref();
+    let move_focus = use_mut_ref(|| None::<(i64, usize)>);
+    {
+        let move_focus = move_focus.clone();
+        use_effect_with(
+            (props.entries.clone(), props.show_playlists),
+            move |(entries, show_playlists)| {
+                let mut pending = move_focus.borrow_mut();
+                if *show_playlists {
+                    pending.take();
+                    return;
+                }
+                let Some((id, previous_index)) = *pending else {
+                    return;
+                };
+                if entries
+                    .get(previous_index)
+                    .is_some_and(|entry| entry.id == id)
+                {
+                    return;
+                }
+                pending.take();
+                let row = format!("#queue li[data-queue-id='{id}']");
+                let focus_lost = document().active_element().is_some_and(|element| {
+                    element.tag_name() == "BODY"
+                        || (element.has_attribute("disabled") && within(Some(&element), &row))
+                });
+                if focus_lost {
+                    if let Some(title) = document()
+                        .query_selector(&format!("{row} .queue-title"))
+                        .ok()
+                        .flatten()
+                        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+                    {
+                        let _ = title.focus();
+                    }
+                }
+            },
+        );
+    }
+    let show_playlists = props.show_playlists;
+    let toggle = props.on_show_playlists.reform(move |_| !show_playlists);
+    let save = {
+        let name_input = name_input.clone();
+        let on_action = props.on_action.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            if let Some(input) = name_input.cast::<HtmlInputElement>() {
+                on_action.emit(Action::SavePlaylist {
+                    name: input.value(),
+                });
+            }
+        })
+    };
     html! {
         <aside id="queue" class="glass deep" data-player-chrome="" aria-label="Queue">
+        if show_playlists {
+            <header><h2>{"Playlists"}</h2><button id="queue-view-toggle" class="secondary" onclick={toggle}>{"Back to queue"}</button></header>
+            <div key="playlists" class="queue-scroll">
+                <form class="playlist-form" onsubmit={save}>
+                    <input ref={name_input} aria-label="Playlist name" placeholder="Playlist name" maxlength="80" required=true disabled={props.entries.is_empty()}/>
+                    <button type="submit" class="secondary" disabled={props.entries.is_empty()}>{"Save queue"}</button>
+                </form>
+                <ol>{for props.saved_names.iter().map(|name| {
+                    let open = {
+                        let name = name.clone();
+                        let on_show_playlists = props.on_show_playlists.clone();
+                        let on_action = props.on_action.clone();
+                        Callback::from(move |_| {
+                            on_action.emit(Action::OpenPlaylist { name: name.clone() });
+                            on_show_playlists.emit(false);
+                        })
+                    };
+                    let export = Action::ExportPlaylist { name: Some(name.clone()) };
+                    let remove = Action::RemovePlaylist { name: name.clone() };
+                    html! {
+                        <li key={name.clone()}>
+                            <button class="queue-title" title={format!("Open {name}")} onclick={open}>{name}</button>
+                            <button class="secondary" aria-label={format!("Export {name}")} onclick={props.on_action.reform(move |_| export.clone())}>{"Export"}</button>
+                            <IconButton label={format!("Remove playlist {name}")} icon="x" onclick={props.on_action.reform(move |_| remove.clone())}/>
+                        </li>
+                    }
+                })}</ol>
+                if props.saved_names.is_empty() { <p class="muted">{"No saved playlists"}</p> }
+            </div>
+        } else {
             <header><h2>{"Queue"}</h2>
+                <button id="queue-view-toggle" class="secondary" onclick={toggle}>{"Playlists"}</button>
+                <button class="secondary" aria-label="Export queue" disabled={props.entries.is_empty()} onclick={props.on_action.reform(|_| Action::ExportPlaylist { name: None })}>{"Export"}</button>
                 <button class="secondary" onclick={props.on_action.reform(|_| Action::CycleRepeat)}>{props.repeat}</button>
                 <button class="secondary" onclick={props.on_action.reform(|_| Action::OpenFiles { append: true, subtitles: false })}>{"Add"}</button>
             </header>
-            <div class="queue-scroll"><ol>{for props.entries.iter().map(|entry| {
+            <div key="queue" class="queue-scroll"><ol>{for props.entries.iter().enumerate().map(|(index, entry)| {
                 let id = entry.id;
                 let title = entry.title.clone().unwrap_or_else(|| file_name(&entry.filename));
-                html! { <li key={id} aria-current={entry.current.filter(|v| *v).map(|_| "true")}>
-                    <button class="queue-title" onclick={props.on_action.reform(move |_| Action::SelectQueue { id })}>{&title}</button>
+                let previous = index.checked_sub(1).map(|index| props.entries[index].id);
+                let after_next = props.entries.get(index + 2).map(|entry| entry.id);
+                let move_entry = |before| {
+                    let move_focus = move_focus.clone();
+                    let on_action = props.on_action.clone();
+                    Callback::from(move |event: MouseEvent| {
+                        *move_focus.borrow_mut() = (event.detail() == 0).then_some((id, index));
+                        on_action.emit(Action::MoveQueue { id, before });
+                    })
+                };
+                html! { <li key={id} data-queue-id={id.to_string()} aria-current={entry.current.filter(|v| *v).map(|_| "true")}>
+                    <button class="queue-title" title={title.clone()} onclick={props.on_action.reform(move |_| Action::SelectQueue { id })}>{&title}</button>
+                    <IconButton label={format!("Move {title} up")} icon="up" disabled={index == 0} onclick={move_entry(previous)}/>
+                    <IconButton label={format!("Move {title} down")} icon="down" disabled={index + 1 == props.entries.len()} onclick={move_entry(after_next)}/>
                     <IconButton label={format!("Remove {title} from queue")} icon="x" onclick={props.on_action.reform(move |_| Action::RemoveQueue { id })}/>
                 </li> }
             })}</ol>
             if props.entries.is_empty() { <p class="muted">{"Drop files here to queue them"}</p> }
             </div>
+        }
         </aside>
     }
 }
@@ -972,6 +1120,8 @@ impl App {
                             <button class="icon-button" data-menu-trigger="" aria-label="Subtitles and audio" title="Subtitles and audio" aria-expanded={(self.panel == Some(Panel::Tracks) || self.panel == Some(Panel::Appearance)).to_string()}
                                 onclick={ctx.link().callback(|_| Msg::Panel(Panel::Tracks))}><Icon name="captions"/></button>
                             <button class="speed" data-menu-trigger="" aria-label="Playback speed" title="Playback speed" aria-expanded={(self.panel == Some(Panel::Speed)).to_string()} onclick={ctx.link().callback(|_| Msg::Panel(Panel::Speed))}>{format!("{}×", state.speed)}</button>
+                            <button class="icon-button" data-menu-trigger="" aria-label="Video adjustments" title="Video adjustments" aria-expanded={(self.panel == Some(Panel::Video)).to_string()} disabled={state.video_params.is_none()}
+                                onclick={ctx.link().callback(|_| Msg::Panel(Panel::Video))}><Icon name="video-adjustments"/></button>
                             <IconButton label="Queue" icon="queue" expanded={self.queue} onclick={ctx.link().callback(|_| Msg::Queue)}/>
                             <IconButton label={if self.fullscreen { "Exit full screen" } else { "Full screen" }} icon={if self.fullscreen { "shrink" } else { "expand" }} onclick={ctx.link().callback(|_| Msg::Fullscreen)}/>
                         </fieldset>
@@ -990,15 +1140,56 @@ impl App {
 
     fn menu_view(&self, ctx: &Context<Self>, panel: Panel) -> Html {
         let state = &self.view.state;
+        let label = match panel {
+            Panel::Speed => "Playback speed",
+            Panel::Video => "Video adjustments",
+            _ => "Subtitles and audio",
+        };
         html! {
-            <div id="menu" class="menu glass" role="menu" aria-label={if panel == Panel::Speed { "Playback speed" } else { "Subtitles and audio" }} data-player-chrome="">
+            <div id="menu" class={classes!("menu", "glass", (panel == Panel::Video).then_some("video-menu"))} role="menu" aria-label={label} data-player-chrome="">
                 if panel == Panel::Speed {
                     {for [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0].iter().map(|&value| html! {
                         <button role="menuitemradio" aria-checked={(state.speed == value).to_string()} onclick={self.choose(ctx, Action::SetSpeed { value })}>
                             {if value == 1.0 { "Normal".into() } else { format!("{value}×") }}
                         </button>
                     })}
+                } else if panel == Panel::Video {
+                    <div class="adjustment-row" role="group" aria-label="Video scaling">
+                        <span class="video-label">{"Scaling"}</span>
+                        {for [(false, "Fit"), (true, "Fill")].map(|(fill, label)| html! {
+                            <button role="menuitemradio" aria-checked={((state.panscan > 0.0) == fill).to_string()}
+                                onclick={self.action(ctx, Action::SetFill { fill })}>{label}</button>
+                        })}
+                    </div>
+                    <div class="adjustment-row aspect-options" role="group" aria-label="Aspect ratio">
+                        <span class="video-label">{"Aspect ratio"}</span>
+                        {for [
+                            (AspectRatio::Original, "Original"), (AspectRatio::Square, "1:1"),
+                            (AspectRatio::Standard, "4:3"), (AspectRatio::Widescreen, "16:9"),
+                            (AspectRatio::Ultrawide, "21:9"),
+                        ].map(|(ratio, label)| {
+                            let actual = state.video_aspect_override.as_f64().filter(|value| *value > 0.0);
+                            let selected = match (actual, ratio.ratio()) {
+                                (Some(actual), Some(expected)) => (actual - expected).abs() < 0.001,
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            html! {
+                                <button role="menuitemradio" aria-checked={selected.to_string()}
+                                    onclick={self.action(ctx, Action::SetAspectRatio { ratio })}>{label}</button>
+                            }
+                        })}
+                    </div>
+                    <div class="adjustment-row" role="group" aria-label="Rotation">
+                        <span class="video-label">{"Rotation"}</span>
+                        <span class="adjustment-value">{format!("{}°", state.video_rotate)}</span>
+                        <button role="menuitem" onclick={self.action(ctx, Action::RotateVideo { reset: false })}>{"Rotate 90°"}</button>
+                        <button role="menuitem" aria-label="Reset rotation" onclick={self.action(ctx, Action::RotateVideo { reset: true })}>{"Reset"}</button>
+                    </div>
                 } else {
+                    {self.delay_controls(ctx, DelayTrack::Subtitle, "Subtitle delay", state.sub_delay)}
+                    {self.delay_controls(ctx, DelayTrack::Audio, "Audio delay", state.audio_delay)}
+                    <hr/>
                     <h3>{"Subtitles"}</h3>
                     <button role="menuitemradio" aria-checked={(!state.track_list.iter().any(|t| t.track_type == TrackType::Sub && t.selected == Some(true))).to_string()}
                         onclick={self.choose(ctx, Action::SelectTrack { track_type: TrackType::Sub, id: None })}>{"Off"}</button>
@@ -1014,6 +1205,29 @@ impl App {
                         })}
                     }
                 }
+            </div>
+        }
+    }
+
+    fn delay_controls(
+        &self,
+        ctx: &Context<Self>,
+        track: DelayTrack,
+        label: &'static str,
+        delay: f64,
+    ) -> Html {
+        html! {
+            <div class="adjustment-row" role="group" aria-label={label}>
+                <span>{label}</span>
+                <output class="adjustment-value" aria-label={label}>{format!("{delay:+.3}s")}</output>
+                {for [
+                    (Adjustment::Decrease, "−", format!("Decrease {label} by 100 ms")),
+                    (Adjustment::Increase, "+", format!("Increase {label} by 100 ms")),
+                    (Adjustment::Reset, "Reset", format!("Reset {label}")),
+                ].map(|(adjustment, text, action_label)| html! {
+                    <button role="menuitem" aria-label={action_label.clone()} title={action_label}
+                        onclick={self.action(ctx, Action::AdjustDelay { track, adjustment })}>{text}</button>
+                })}
             </div>
         }
     }

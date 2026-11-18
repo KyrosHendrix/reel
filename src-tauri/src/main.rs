@@ -82,6 +82,7 @@ enum Work {
     Snapshot(LegacyPreferences, Reply),
     Action(Action, Reply),
     Event(Value),
+    ExportPlaylist(Option<String>, Option<std::path::PathBuf>, Reply),
     Shutdown(mpsc::Sender<()>),
 }
 
@@ -104,7 +105,9 @@ impl Engine {
             .ok()
             .filter(|p| p.exists())
             .unwrap_or_else(|| "mpv".into());
-        let config_root = std::env::var_os("REEL_CONFIG_DIR")
+        let config_override = std::env::var_os("REEL_CONFIG_DIR");
+        let config_root = config_override
+            .clone()
             .map(std::path::PathBuf::from)
             .map(Ok)
             .unwrap_or_else(|| paths.app_config_dir().map_err(|e| e.to_string()))?;
@@ -113,7 +116,14 @@ impl Engine {
         let shots = paths.picture_dir().unwrap_or_else(|_| config.clone());
         let pipe = format!(r"\\.\pipe\reel-{}", std::process::id());
 
-        let child = Command::new(&exe)
+        let mut command = Command::new(&exe);
+        if config_override.is_some() {
+            command.arg(format!(
+                "--watch-later-directory={}",
+                config.join("watch_later").display()
+            ));
+        }
+        let child = command
             .arg(format!("--wid={hwnd}"))
             .arg(format!("--input-ipc-server={pipe}"))
             .arg(format!("--config-dir={}", config.display()))
@@ -206,7 +216,7 @@ fn run_player(
             save_failed = true;
             let _ = app.emit(
                 "player-notice",
-                format!("Could not save player preferences: {error}"),
+                format!("Could not save player data: {error}"),
             );
         }
         Err(_) => {}
@@ -285,6 +295,17 @@ fn run_player(
                         let _ = app.emit("player-state", player.view());
                     }
                 }
+            }
+            Ok(Work::ExportPlaylist(name, path, reply)) => {
+                let result = if let Some(path) = path {
+                    player.export_playlist(name.as_deref(), &path).map(|()| {
+                        let _ = app.emit("player-notice", "Playlist exported");
+                        player.view()
+                    })
+                } else {
+                    Ok(player.view())
+                };
+                let _ = reply.send(result);
             }
             Ok(Work::Shutdown(reply)) => {
                 save_preferences(&mut player);
@@ -368,6 +389,36 @@ async fn player_action(
     engine: State<'_, Engine>,
     action: Action,
 ) -> Result<View, String> {
+    if let Action::ExportPlaylist { name } = action {
+        let filename = if name.is_some() {
+            "playlist.m3u8"
+        } else {
+            "queue.m3u8"
+        };
+        let path = tauri::async_runtime::spawn_blocking(move || {
+            let dialog = app
+                .dialog()
+                .file()
+                .set_title("Export playlist")
+                .add_filter("M3U8 playlist", &["m3u8"])
+                .set_file_name(filename);
+            let dialog = if let Some(window) = app.get_webview_window("main") {
+                dialog.set_parent(&window)
+            } else {
+                dialog
+            };
+            dialog
+                .blocking_save_file()
+                .map(|path| path.into_path().map_err(|error| error.to_string()))
+                .transpose()
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        return request(engine.sender.clone(), move |reply| {
+            Work::ExportPlaylist(name, path, reply)
+        })
+        .await;
+    }
     let action = if let Action::OpenFiles { append, subtitles } = action {
         let paths = tauri::async_runtime::spawn_blocking(move || {
             let dialog = app.dialog().file();

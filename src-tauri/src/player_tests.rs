@@ -223,15 +223,14 @@ fn changing_volume_only_unmutes_when_needed() {
 #[test]
 fn migration_applies_preferences_even_when_the_first_save_fails() {
     let mut p = player();
-    let temporary = p.preferences_path.with_extension("json.tmp");
-    std::fs::create_dir_all(&temporary).unwrap();
+    std::fs::create_dir_all(&p.preferences_path).unwrap();
     p.migrate(LegacyPreferences {
         volume: Some("25".into()),
         ..Default::default()
     })
     .unwrap();
     assert!(p.save().is_err());
-    std::fs::remove_dir(&temporary).unwrap();
+    std::fs::remove_dir(&p.preferences_path).unwrap();
     p.save().unwrap();
     assert_eq!(p.state.volume, 25.0);
     std::fs::remove_file(&p.preferences_path).unwrap();
@@ -652,6 +651,313 @@ fn queue_actions_resolve_ids_against_mpv_even_before_the_playlist_event() {
             json!(["playlist-remove", 1]),
         ]
     );
+}
+
+#[test]
+fn moving_a_duplicate_uses_live_ids_and_only_reorders_the_playlist() {
+    let mut p = player();
+    let mut entries = queue(1, 3).to_vec();
+    entries[2].filename = entries[1].filename.clone();
+    p.transport
+        .properties
+        .insert("playlist".into(), json!(entries));
+    p.dispatch(Action::MoveQueue {
+        id: entries[1].id,
+        before: None,
+    })
+    .unwrap();
+    p.dispatch(Action::MoveQueue {
+        id: entries[0].id,
+        before: Some(-1),
+    })
+    .unwrap();
+    assert_eq!(
+        p.transport.commands,
+        [
+            json!(["get_property", "playlist"]),
+            json!(["playlist-move", 1, 3]),
+            json!(["get_property", "playlist"]),
+        ]
+    );
+}
+
+#[test]
+fn restart_uses_saved_order_and_active_occurrence_after_missing_paths() {
+    let mut p = player();
+    let directory = p.preferences_path.parent().unwrap().to_owned();
+    std::fs::create_dir_all(&directory).unwrap();
+    let existing = directory.join("video.mkv");
+    let missing = directory.join("missing.mkv");
+    let folder = directory.join("folder");
+    std::fs::write(&existing, "").unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let mut entries = queue(2, 4).to_vec();
+    for (entry, path) in entries
+        .iter_mut()
+        .zip([&existing, &missing, &existing, &folder])
+    {
+        entry.filename = path.to_string_lossy().into_owned();
+    }
+    p.transport
+        .properties
+        .insert("playlist".into(), json!(entries));
+    p.event(json!({"event": "property-change", "name": "playlist", "data": entries}))
+        .unwrap();
+    p.save().unwrap();
+    let mut restarted = Player::new(RecordingMpv::default(), p.preferences_path.clone());
+    restarted.initialize(vec![]).unwrap();
+    assert!(restarted.transport.commands.ends_with(&[
+        json!(["loadfile", existing, "append"]),
+        json!(["loadfile", existing, "append"]),
+        json!(["loadfile", folder, "append"]),
+        json!(["set_property", "playlist-pos", 1]),
+        json!(["set_property", "pause", false]),
+    ]));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn startup_keeps_the_saved_queue_while_media_is_offline() {
+    let p = player();
+    let queue_path = p.preferences_path.with_file_name("queue.json");
+    let media = queue_path.with_file_name("offline.mkv");
+    let saved = json!({"paths": [&media], "active": 0});
+    write_json(&queue_path, &saved).unwrap();
+    let mut transport = RecordingMpv::default();
+    transport.properties.insert("playlist".into(), json!([]));
+    let mut offline = Player::new(transport, p.preferences_path.clone());
+    offline.initialize(vec![]).unwrap();
+    offline
+        .event(json!({"event":"property-change","name":"playlist","data":[]}))
+        .unwrap();
+    offline.save().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&queue_path).unwrap()).unwrap(),
+        saved
+    );
+
+    std::fs::write(&media, "").unwrap();
+    let mut online = Player::new(RecordingMpv::default(), p.preferences_path);
+    online.initialize(vec![]).unwrap();
+    assert!(online
+        .transport
+        .commands
+        .contains(&json!(["loadfile", media, "append"])));
+    std::fs::remove_dir_all(queue_path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn expanding_a_fallback_folder_preserves_offline_entries_until_a_queue_edit() {
+    let initial = player();
+    let queue_path = initial.preferences_path.with_file_name("queue.json");
+    let folder = queue_path.with_file_name("fallback");
+    std::fs::create_dir_all(&folder).unwrap();
+    let saved = json!({"paths": [queue_path.with_file_name("offline.mkv"), &folder], "active": 0});
+    write_json(&queue_path, &saved).unwrap();
+
+    let mut restored = Player::new(RecordingMpv::default(), initial.preferences_path);
+    restored.initialize(vec![]).unwrap();
+    let mut entries = queue(0, 1).to_vec();
+    entries[0].filename = folder.join("clip.mkv").to_str().unwrap().into();
+    restored
+        .transport
+        .properties
+        .insert("playlist".into(), json!(entries));
+    restored
+        .event(json!({"event":"property-change","name":"playlist","data":entries}))
+        .unwrap();
+    restored.save().unwrap();
+    let read_queue =
+        || serde_json::from_slice::<Value>(&std::fs::read(&queue_path).unwrap()).unwrap();
+    assert_eq!(read_queue(), saved);
+
+    restored
+        .dispatch(Action::RemoveQueue { id: entries[0].id })
+        .unwrap();
+    restored
+        .transport
+        .properties
+        .insert("playlist".into(), json!([]));
+    restored.save().unwrap();
+    assert_eq!(read_queue()["paths"], json!([]));
+    std::fs::remove_dir_all(queue_path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn protected_queue_waits_for_the_replacement_to_load() {
+    let initial = player();
+    let queue_path = initial.preferences_path.with_file_name("queue.json");
+    let saved = json!({"paths": [queue_path.with_file_name("offline.mkv")], "active": 0});
+    write_json(&queue_path, &saved).unwrap();
+    let mut restored = Player::new(RecordingMpv::default(), initial.preferences_path);
+    restored.initialize(vec![]).unwrap();
+    let open = |path: &std::path::Path| Action::OpenPaths {
+        paths: vec![path.to_string_lossy().into_owned()],
+        append: false,
+    };
+    let read_queue =
+        || serde_json::from_slice::<Value>(&std::fs::read(&queue_path).unwrap()).unwrap();
+
+    let mut entry = queue(0, 1)[0].clone();
+    let corrupt = queue_path.with_file_name("bad.mkv");
+    entry.filename = corrupt.to_string_lossy().into_owned();
+    restored
+        .transport
+        .properties
+        .insert("playlist".into(), json!([entry]));
+    restored.dispatch(open(&corrupt)).unwrap();
+    restored
+        .event(json!({"event":"end-file","reason":"error","playlist_entry_id": entry.id}))
+        .unwrap();
+    restored.save().unwrap();
+    assert_eq!(read_queue(), saved);
+
+    let old_id = entry.id;
+    let replacement = queue_path.with_file_name("folder");
+    entry.id += 1;
+    entry.filename = replacement.to_string_lossy().into_owned();
+    restored
+        .transport
+        .properties
+        .insert("playlist".into(), json!([entry]));
+    restored.dispatch(open(&replacement)).unwrap();
+    restored
+        .event(json!({"event":"start-file","playlist_entry_id":old_id}))
+        .unwrap();
+    restored.event(json!({"event":"file-loaded"})).unwrap();
+    restored.save().unwrap();
+    assert_eq!(read_queue(), saved);
+
+    let child = replacement.join("clip.mkv");
+    let first_child_id = entry.id + 1;
+    restored.event(json!({"event":"end-file","reason":"redirect","playlist_entry_id":entry.id,"playlist_insert_id":first_child_id,"playlist_insert_num_entries":1})).unwrap();
+    entry.id = first_child_id;
+    entry.filename = child.to_string_lossy().into_owned();
+    restored
+        .transport
+        .properties
+        .insert("playlist".into(), json!([entry]));
+    restored
+        .event(json!({"event":"start-file","playlist_entry_id":entry.id}))
+        .unwrap();
+    restored.event(json!({"event":"file-loaded"})).unwrap();
+    restored.save().unwrap();
+    assert_eq!(read_queue(), json!({"paths": [&child], "active": 0}));
+    std::fs::remove_dir_all(queue_path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_second_replacement_must_load_before_it_can_replace_the_saved_queue() {
+    let initial = player();
+    let queue_path = initial.preferences_path.with_file_name("queue.json");
+    let saved = json!({"paths": [queue_path.with_file_name("offline.mkv")], "active": 0});
+    write_json(&queue_path, &saved).unwrap();
+    let mut restored = Player::new(RecordingMpv::default(), initial.preferences_path);
+    restored.initialize(vec![]).unwrap();
+
+    for (id, filename, loaded) in [(1, "good.mkv", true), (2, "bad.mkv", false)] {
+        let mut entry = queue(0, 1)[0].clone();
+        entry.id = id;
+        entry.filename = queue_path.with_file_name(filename).to_str().unwrap().into();
+        entry.current = loaded.then_some(true);
+        restored
+            .transport
+            .properties
+            .insert("playlist".into(), json!([entry]));
+        restored
+            .dispatch(Action::OpenPaths {
+                paths: vec![entry.filename],
+                append: false,
+            })
+            .unwrap();
+        restored
+            .event(json!({"event":"start-file","playlist_entry_id":id}))
+            .unwrap();
+        if loaded {
+            restored.event(json!({"event":"file-loaded"})).unwrap();
+        } else {
+            restored
+                .event(json!({"event":"end-file","reason":"error","playlist_entry_id":id}))
+                .unwrap();
+        }
+    }
+
+    restored.save().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&queue_path).unwrap()).unwrap(),
+        saved
+    );
+    std::fs::remove_dir_all(queue_path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn named_playlist_writes_keep_changes_from_other_windows() {
+    let mut first = player();
+    let mut second = Player::new(RecordingMpv::default(), first.preferences_path.clone());
+    for (window, name) in [(&mut first, "First"), (&mut second, "Second")] {
+        window
+            .transport
+            .properties
+            .insert("playlist".into(), json!(queue(0, 1)));
+        window
+            .dispatch(Action::SavePlaylist { name: name.into() })
+            .unwrap();
+    }
+    let reopened = Player::new(RecordingMpv::default(), first.preferences_path.clone());
+    assert_eq!(&*reopened.view().saved_playlists, &["First", "Second"]);
+    first
+        .dispatch(Action::RemovePlaylist {
+            name: "First".into(),
+        })
+        .unwrap();
+    let reopened = Player::new(RecordingMpv::default(), first.preferences_path.clone());
+    assert_eq!(&*reopened.view().saved_playlists, &["Second"]);
+    std::fs::remove_dir_all(first.preferences_path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn playlist_export_keeps_utf8_paths_order_duplicates_and_urls() {
+    let mut p = player();
+    let directory = p.preferences_path.parent().unwrap().to_owned();
+    let mut entries = queue(0, 3).to_vec();
+    let media = directory.join("# 媒体.mkv");
+    entries[0].filename = media.to_string_lossy().into_owned();
+    entries[1].filename = "https://example.test/video.mkv".into();
+    entries[2].filename = entries[0].filename.clone();
+    p.transport
+        .properties
+        .insert("playlist".into(), json!(entries));
+    p.dispatch(Action::SavePlaylist {
+        name: " Film ".into(),
+    })
+    .unwrap();
+    assert_eq!(&*p.view().saved_playlists, &["Film"]);
+    let destination = directory.join("exports").join("film.m3u8");
+    let mut restarted = Player::new(RecordingMpv::default(), p.preferences_path.clone());
+    restarted
+        .export_playlist(Some("Film"), &destination)
+        .unwrap();
+    let expected = "#EXTM3U\n./../# 媒体.mkv\nhttps://example.test/video.mkv\n./../# 媒体.mkv\n";
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), expected);
+    entries[1].filename.push_str("\n#INJECTED");
+    restarted
+        .transport
+        .properties
+        .insert("playlist".into(), json!(entries));
+    assert!(restarted.export_playlist(None, &destination).is_err());
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), expected);
+    restarted
+        .dispatch(Action::RemovePlaylist {
+            name: "Film".into(),
+        })
+        .unwrap();
+    assert!(
+        Player::new(RecordingMpv::default(), p.preferences_path.clone())
+            .view()
+            .saved_playlists
+            .is_empty()
+    );
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
