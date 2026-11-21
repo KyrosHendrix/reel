@@ -34,13 +34,15 @@ Tauri runs Trunk to compile the Rust interface into `dist`. The installer is wri
 
 ## Test
 
-Run the Rust behavior tests and the source-language gate:
+Run the Rust behavior tests, the source-language gate, and the no-comments lint:
 
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path ui/Cargo.toml --lib
 ./scripts/check-rust.ps1
 ./scripts/check-rust.tests.ps1
+./scripts/check-comments.ps1
+./scripts/check-comments.tests.ps1
 ```
 
 Build with embedded assets before native integration tests:
