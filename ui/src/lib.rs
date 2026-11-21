@@ -1,6 +1,10 @@
+mod title;
+
 use percent_encoding::percent_decode_str;
 use reel_model::{Action, PlaybackProgress, TrackType, View};
 use serde_json::Value;
+
+pub use title::display_title;
 
 pub fn clock(seconds: f64) -> String {
     let time = if seconds.is_finite() {

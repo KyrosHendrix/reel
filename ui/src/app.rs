@@ -13,7 +13,7 @@ use reel_model::{
     TrackType, View,
 };
 use reel_ui::{
-    accept_revision, clock, file_name, pasted_path, record_progress, repeat_label,
+    accept_revision, clock, display_title, file_name, pasted_path, record_progress, repeat_label,
     replaces_preview, shortcut, PointerWake, Shortcut,
 };
 use serde::Deserialize;
@@ -167,10 +167,11 @@ impl App {
             self.wake();
         }
         if title_changed {
-            let title = if self.view.state.media_title.is_empty() {
+            let clean = display_title(&self.view.state.media_title);
+            let title = if clean.is_empty() {
                 "Reel".into()
             } else {
-                format!("{} - Reel", self.view.state.media_title)
+                format!("{clean} - Reel")
             };
             document().set_title(&title);
             Self::window_request(ctx, "setTitle", json!([title]));
@@ -890,8 +891,9 @@ impl Component for App {
             .track_list
             .iter()
             .any(|t| t.track_type == TrackType::Video);
-        let playback_title = (has_video && !state.idle_active && !state.media_title.is_empty())
-            .then_some(state.media_title.as_str());
+        let clean_title = display_title(&state.media_title);
+        let playback_title = (has_video && !state.idle_active && !clean_title.is_empty())
+            .then_some(clean_title.as_str());
         let dismiss = ctx.link().batch_callback(|event: PointerEvent| {
             (!within(
                 target_element(&event).as_ref(),
@@ -925,7 +927,7 @@ impl Component for App {
                         <button class="muted" disabled={self.cinema} onclick={ctx.link().callback(|_| Msg::Help(true))}>{"Press "}<kbd>{"?"}</kbd>{" for shortcuts"}</button>
                     </section>
                 } else if !has_video {
-                    <section id="audio"><Icon name="music"/><p>{&state.media_title}</p></section>
+                    <section id="audio"><Icon name="music"/><p>{&clean_title}</p></section>
                 }
                 if !self.cinema {
                     <div id="playback-scrim" data-player-chrome=""/>
@@ -1073,7 +1075,13 @@ fn queue_panel(props: &QueueProps) -> Html {
             </header>
             <div key="queue" class="queue-scroll"><ol>{for props.entries.iter().enumerate().map(|(index, entry)| {
                 let id = entry.id;
-                let title = entry.title.clone().unwrap_or_else(|| file_name(&entry.filename));
+                let title = display_title(
+                    entry
+                        .title
+                        .as_deref()
+                        .filter(|title| !title.is_empty())
+                        .unwrap_or(&file_name(&entry.filename)),
+                );
                 let previous = index.checked_sub(1).map(|index| props.entries[index].id);
                 let after_next = props.entries.get(index + 2).map(|entry| entry.id);
                 let move_entry = |before| {
