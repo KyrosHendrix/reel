@@ -97,6 +97,9 @@ fieldset:disabled button { opacity: .35; cursor: default; }
 #center-play .play { width: 64px; height: 64px; border: 1px solid #ffffff40; border-radius: 50%; background: #161619bc; box-shadow: 0 6px 24px #0004; }
 #center-play .play:hover { background: #303035eb; }
 #center-play .play svg { width: 28px; height: 28px; }
+#skip-segment { position: absolute; right: var(--controls-inset); bottom: var(--panel-bottom); min-height: 36px; padding: 6px 14px; border-radius: 10px; font-weight: 600; letter-spacing: .01em; cursor: pointer; z-index: 15; }
+#skip-segment:hover { background-color: #2c2c32cc; }
+#skip-segment svg { width: 15px; height: 15px; }
 .seek-row { display: grid; grid-template: 22px 20px / 1fr auto; align-items: center; height: var(--timeline-height); }
 .time { min-height: 20px; padding: 0; font-size: 12px; letter-spacing: .02em; color: #ffffffe0; font-variant-numeric: tabular-nums; }
 .seek-row button.time { min-width: 44px; justify-content: flex-end; }

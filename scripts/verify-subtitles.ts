@@ -1195,6 +1195,30 @@ if (verifyPlayerFeatures) {
   await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "shown"'), "wake after hidden queue drop");
   await ui.click('button[aria-label="Queue"]');
   await until(() => ui.evaluate('!document.querySelector("#queue")'), "close queue after hidden drop check");
+  const chapterMeta = path.join(output, "chapters.ffmeta");
+  const chaptered = path.join(output, "chaptered.mkv");
+  await writeFile(
+    chapterMeta,
+    ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=4000\ntitle=Intro\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=4000\nEND=8000\ntitle=Episode\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=8000\nEND=12000\ntitle=End Credits\n",
+  );
+  const madeChapters = spawnSync(
+    "ffmpeg",
+    ["-y", "-loglevel", "error", "-i", media, "-i", chapterMeta, "-map_metadata", "1", "-codec", "copy", chaptered],
+    { encoding: "utf8", windowsHide: true },
+  );
+  assert.equal(madeChapters.status, 0, madeChapters.stderr);
+  await invoke({ type: "open_paths", paths: [chaptered, queueMedia], append: false });
+  await until(async () => (await ui.mpv("get_property", "path")) === chaptered, "chaptered media loaded");
+  await ui.mpv("set_property", "pause", true);
+  await ui.mpv("seek", 1, "absolute+exact");
+  await until(() => ui.evaluate('document.querySelector("#skip-segment")?.textContent?.trim() === "Skip intro"'), "skip intro button appears");
+  await ui.click("#skip-segment");
+  await until(async () => Number(await ui.mpv("get_property", "time-pos")) >= 4 && await ui.evaluate('!document.querySelector("#skip-segment")'), "skip intro seeks to next chapter");
+  await ui.mpv("seek", 9, "absolute+exact");
+  await until(() => ui.evaluate('document.querySelector("#skip-segment")?.textContent?.trim() === "Next episode"'), "next episode button appears in end credits");
+  await ui.click("#skip-segment");
+  await until(async () => (await ui.mpv("get_property", "path")) === queueMedia, "next episode advances queue");
+  results.push({ check: "chapter skip button skips intros and advances to the next episode in end credits", status: "PASS" });
   results.push({ check: "center pause and resume allow controls to auto-hide after pointer exit", status: "PASS" });
 
   await ui.mpv("set_property", "pause", true);
