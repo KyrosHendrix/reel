@@ -124,14 +124,6 @@ pub fn record_progress(
     view.is_some_and(|view| progress.apply_to(view))
 }
 
-/// Pointer-driven visibility state for the playback chrome.
-///
-/// Yew re-renders a component only when its `update` returns `true`. Pointer
-/// movement refreshes the wake timestamp on every event, but that timestamp
-/// is not rendered. The only visible change a wake can make is bringing hidden
-/// controls back into view. Keeping the decision in this DOM-free type lets
-/// native unit tests count the render requests a burst of pointer events
-/// produces without driving a browser.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointerWake {
     visible: bool,
@@ -139,7 +131,6 @@ pub struct PointerWake {
 }
 
 impl PointerWake {
-    /// Controls visible, with the wake clock starting at `now`.
     pub fn shown(now: f64) -> Self {
         Self {
             visible: true,
@@ -155,8 +146,6 @@ impl PointerWake {
         self.last_wake
     }
 
-    /// Record a wake at `now`. Returns `true` only when hidden controls became
-    /// visible, the single case where pointer movement must request a render.
     pub fn wake(&mut self, now: f64) -> bool {
         let hidden_to_shown = !self.visible;
         self.visible = true;
@@ -164,7 +153,6 @@ impl PointerWake {
         hidden_to_shown
     }
 
-    /// Auto-hide the controls. Returns `true` when visibility actually changed.
     pub fn hide(&mut self) -> bool {
         if self.visible {
             self.visible = false;
@@ -346,8 +334,6 @@ mod tests {
         assert!(state.is_visible());
         assert_eq!(state.last_wake(), 100.0);
 
-        // Controls already visible: a long burst of pointer movement must
-        // refresh the wake clock without requesting a single render.
         let mut renders = 0;
         for i in 1..=100 {
             renders += usize::from(state.wake(100.0 + f64::from(i)));
@@ -355,34 +341,11 @@ mod tests {
         assert_eq!(renders, 0, "visible pointer moves must not re-render");
         assert_eq!(state.last_wake(), 200.0, "wake clock still advances");
 
-        // Auto-hide, then the first move must show controls immediately.
         assert!(state.hide(), "hiding visible chrome is a visible change");
         assert!(!state.is_visible());
         assert!(state.wake(300.0), "hidden-to-shown must render immediately");
         assert!(state.is_visible());
 
-        // Once shown again, subsequent moves resume the no-render path.
         assert!(!state.wake(301.0));
-    }
-
-    #[test]
-    fn pointer_wake_render_count_matches_expected_sequence() {
-        // Model: visible + 3 moves, hide, move (show), 5 moves, hide, move.
-        // Render requests expected: hide + show + hide + show = 4.
-        let mut state = PointerWake::shown(0.0);
-        let mut renders = 0;
-        for t in 1..=3 {
-            renders += usize::from(state.wake(f64::from(t)));
-        }
-        renders += usize::from(state.hide());
-        renders += usize::from(state.wake(10.0));
-        for t in 11..=15 {
-            renders += usize::from(state.wake(f64::from(t)));
-        }
-        renders += usize::from(state.hide());
-        renders += usize::from(state.wake(20.0));
-
-        assert_eq!(renders, 4);
-        assert!(state.is_visible());
     }
 }

@@ -1,0 +1,1 @@
+- Never write code comments in this repository, including inline, block, and documentation comments.

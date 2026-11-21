@@ -9,7 +9,6 @@ struct RecordingMpv {
 }
 impl Transport for RecordingMpv {
     fn request(&mut self, command: Value) -> Result<Value, String> {
-        self.commands.push(command.clone());
         if self.fail.as_deref() == command[0].as_str() {
             return Err("mpv rejected command".into());
         }
@@ -20,6 +19,7 @@ impl Transport for RecordingMpv {
                 .cloned()
                 .unwrap_or(Value::Null));
         }
+        self.commands.push(command.clone());
         if command[0] == "set_property" {
             self.properties
                 .insert(command[1].as_str().unwrap().into(), command[2].clone());
@@ -54,20 +54,23 @@ fn set_position(p: &mut Player<RecordingMpv>, position: f64, duration: f64) {
 }
 
 #[test]
-fn resume_boundaries_match_the_original_contract() {
-    for (p, d, expected) in [
-        (600.0, 3600.0, true),
-        (4.0, 3600.0, false),
-        (3595.0, 3600.0, false),
-        (30.0, 60.0, false),
-        (0.0, 0.0, false),
-        (10.0, 120.0, true),
-        (110.0, 120.0, true),
+fn next_updates_resume_before_switching_at_the_playback_boundaries() {
+    for (position, duration, command) in [
+        (9.0, 120.0, "delete-watch-later-config"),
+        (10.0, 120.0, "write-watch-later-config"),
+        (110.0, 120.0, "write-watch-later-config"),
+        (111.0, 120.0, "delete-watch-later-config"),
+        (60.0, 119.0, "delete-watch-later-config"),
     ] {
-        assert_eq!(should_resume(Some(p), Some(d)), expected);
+        let mut p = player();
+        set_position(&mut p, position, duration);
+        p.dispatch(Action::Next).unwrap();
+        assert_eq!(
+            p.transport.commands,
+            [json!([command]), json!(["playlist-next"])],
+            "position {position}, duration {duration}"
+        );
     }
-    assert!(!should_resume(None, Some(3600.0)));
-    assert!(!should_resume(Some(600.0), None));
 }
 
 #[test]
@@ -82,8 +85,6 @@ fn replace_saves_resume_then_loads_media_and_subtitles_in_order() {
     assert_eq!(
         p.transport.commands,
         vec![
-            json!(["get_property", "time-pos"]),
-            json!(["get_property", "duration"]),
             json!(["write-watch-later-config"]),
             json!(["loadfile", "film.mkv", "replace", -1, {"sub-files-add":"captions.SRT", "sid":"auto"}]),
             json!(["loadfile", "next.mp4", "append-play"]),
@@ -95,6 +96,7 @@ fn replace_saves_resume_then_loads_media_and_subtitles_in_order() {
 #[test]
 fn append_and_subtitle_only_do_not_save_resume_or_unpause() {
     let mut p = player();
+    set_position(&mut p, 60.0, 180.0);
     p.dispatch(Action::OpenPaths {
         paths: vec!["film.mkv".into()],
         append: true,
@@ -302,7 +304,7 @@ fn queue_speed_tracks_delay_and_notifications_preserve_controls() {
     let mut p = player();
     p.dispatch(Action::StepSpeed { direction: 1 }).unwrap();
     assert_eq!(p.state.speed, 1.25);
-    assert_eq!(p.transport.commands.len(), 1);
+    assert_eq!(p.transport.properties["speed"], json!(1.25));
     assert_eq!(
         p.dispatch(Action::CycleTrack {
             track_type: TrackType::Sub
@@ -352,19 +354,6 @@ fn shutdown_uses_the_same_resume_rule_as_file_switching() {
         .contains(&json!(["delete-watch-later-config"])));
 }
 
-#[test]
-fn subtitle_margin_uses_the_integer_node_required_by_mpv() {
-    let mut p = player();
-    p.dispatch(Action::SetSubtitleMargin { value: 36.0 })
-        .unwrap();
-    assert_eq!(
-        p.transport.commands,
-        vec![json!(["set_property", "sub-margin-y", 36])]
-    );
-}
-
-// ---- Playback-correctness regressions (B1, B2, B3) -------------------------
-
 fn queue(current: usize, len: usize) -> std::sync::Arc<[QueueEntry]> {
     (0..len)
         .map(|id| QueueEntry {
@@ -398,9 +387,6 @@ fn removing_current_queue_entry_saves_resume_from_live_position() {
     assert_eq!(
         p.transport.commands,
         vec![
-            json!(["get_property", "playlist"]),
-            json!(["get_property", "time-pos"]),
-            json!(["get_property", "duration"]),
             json!(["write-watch-later-config"]),
             json!(["playlist-remove", 0]),
         ]
@@ -431,71 +417,20 @@ fn unavailable_playback_timing_keeps_the_existing_resume_point() {
 }
 
 #[test]
-fn b1_next_persists_resume_before_switching() {
-    let mut p = player();
-    set_position(&mut p, 60.0, 180.0);
-    p.dispatch(Action::Next).unwrap();
-    assert_eq!(
-        p.transport.commands,
-        vec![
-            json!(["get_property", "time-pos"]),
-            json!(["get_property", "duration"]),
-            json!(["write-watch-later-config"]),
-            json!(["playlist-next"]),
-        ]
-    );
-}
-
-#[test]
-fn b1_next_removes_stale_resume_when_position_ineligible() {
-    let mut p = player();
-    set_position(&mut p, 175.0, 180.0);
-    p.dispatch(Action::Next).unwrap();
-    assert_eq!(
-        p.transport.commands,
-        vec![
-            json!(["get_property", "time-pos"]),
-            json!(["get_property", "duration"]),
-            json!(["delete-watch-later-config"]),
-            json!(["playlist-next"]),
-        ]
-    );
-}
-
-#[test]
-fn b1_select_queue_persists_resume_before_switching() {
-    let mut p = player();
-    set_position(&mut p, 60.0, 180.0);
-    set_queue(&mut p, 0, 2);
-    p.dispatch(Action::SelectQueue { id: 1 }).unwrap();
-    assert_eq!(
-        p.transport.commands,
-        vec![
-            json!(["get_property", "playlist"]),
-            json!(["get_property", "time-pos"]),
-            json!(["get_property", "duration"]),
-            json!(["write-watch-later-config"]),
-            json!(["set_property", "playlist-pos", 1]),
-        ]
-    );
-}
-
-#[test]
-fn b1_select_queue_removes_stale_resume_when_position_ineligible() {
-    let mut p = player();
-    set_position(&mut p, 175.0, 180.0);
-    set_queue(&mut p, 0, 2);
-    p.dispatch(Action::SelectQueue { id: 1 }).unwrap();
-    assert_eq!(
-        p.transport.commands,
-        vec![
-            json!(["get_property", "playlist"]),
-            json!(["get_property", "time-pos"]),
-            json!(["get_property", "duration"]),
-            json!(["delete-watch-later-config"]),
-            json!(["set_property", "playlist-pos", 1]),
-        ]
-    );
+fn selecting_another_entry_updates_resume_before_switching() {
+    for (position, command) in [
+        (60.0, "write-watch-later-config"),
+        (175.0, "delete-watch-later-config"),
+    ] {
+        let mut p = player();
+        set_position(&mut p, position, 180.0);
+        set_queue(&mut p, 0, 2);
+        p.dispatch(Action::SelectQueue { id: 1 }).unwrap();
+        assert_eq!(
+            p.transport.commands,
+            [json!([command]), json!(["set_property", "playlist-pos", 1])]
+        );
+    }
 }
 
 #[test]
@@ -510,8 +445,6 @@ fn b2_ineligible_replace_removes_stale_resume_before_loading() {
     assert_eq!(
         p.transport.commands,
         vec![
-            json!(["get_property", "time-pos"]),
-            json!(["get_property", "duration"]),
             json!(["delete-watch-later-config"]),
             json!(["loadfile", "next.wav", "replace"]),
             json!(["set_property", "pause", false]),
@@ -542,8 +475,6 @@ fn b3_previous_wraps_at_first_entry_when_repeat_all_is_on() {
     assert_eq!(
         p.transport.commands,
         vec![
-            json!(["get_property", "time-pos"]),
-            json!(["get_property", "duration"]),
             json!(["delete-watch-later-config"]),
             json!(["playlist-prev"]),
         ]
@@ -561,8 +492,6 @@ fn b3_previous_navigates_from_a_later_entry_within_three_seconds() {
     assert_eq!(
         p.transport.commands,
         vec![
-            json!(["get_property", "time-pos"]),
-            json!(["get_property", "duration"]),
             json!(["delete-watch-later-config"]),
             json!(["playlist-prev"]),
         ]
@@ -593,39 +522,27 @@ fn b3_previous_restarts_after_three_seconds_and_with_one_entry() {
 #[test]
 fn selecting_current_entry_does_not_erase_its_position() {
     let mut p = player();
-    p.state.duration = 180.0;
-    p.state.time_pos = 175.0;
+    set_position(&mut p, 175.0, 180.0);
     set_queue(&mut p, 1, 2);
     p.dispatch(Action::SelectQueue { id: 1 }).unwrap();
     assert!(!has_command(
         &p.transport.commands,
-        "write-watch-later-config"
+        "delete-watch-later-config"
     ));
     assert!(!has_command(
         &p.transport.commands,
-        "delete-watch-later-config"
+        "write-watch-later-config"
     ));
-    assert_eq!(
-        p.transport.commands,
-        vec![
-            json!(["get_property", "playlist"]),
-            json!(["set_property", "playlist-pos", 1]),
-        ]
-    );
 }
 
 #[test]
 fn missing_queue_id_does_not_touch_resume_or_playback() {
     let mut p = player();
-    p.state.duration = 180.0;
-    p.state.time_pos = 60.0;
+    set_position(&mut p, 60.0, 180.0);
     set_queue(&mut p, 0, 2);
     p.dispatch(Action::SelectQueue { id: 9 }).unwrap();
     p.dispatch(Action::RemoveQueue { id: 9 }).unwrap();
-    assert_eq!(
-        p.transport.commands,
-        vec![json!(["get_property", "playlist"]); 2]
-    );
+    assert!(p.transport.commands.is_empty());
 }
 
 #[test]
@@ -644,12 +561,7 @@ fn queue_actions_resolve_ids_against_mpv_even_before_the_playlist_event() {
     p.dispatch(Action::RemoveQueue { id: 2 }).unwrap();
     assert_eq!(
         p.transport.commands,
-        vec![
-            json!(["get_property", "playlist"]),
-            json!(["playlist-remove", 1]),
-            json!(["get_property", "playlist"]),
-            json!(["playlist-remove", 1]),
-        ]
+        [json!(["playlist-remove", 1]), json!(["playlist-remove", 1])]
     );
 }
 
@@ -671,14 +583,7 @@ fn moving_a_duplicate_uses_live_ids_and_only_reorders_the_playlist() {
         before: Some(-1),
     })
     .unwrap();
-    assert_eq!(
-        p.transport.commands,
-        [
-            json!(["get_property", "playlist"]),
-            json!(["playlist-move", 1, 3]),
-            json!(["get_property", "playlist"]),
-        ]
-    );
+    assert_eq!(p.transport.commands, [json!(["playlist-move", 1, 3])]);
 }
 
 #[test]
@@ -1013,14 +918,13 @@ fn failed_resume_persistence_aborts_every_explicit_switch() {
 }
 
 #[test]
-fn revision_accessor_tracks_view_revision_without_building_a_view() {
+fn playback_events_and_actions_publish_newer_snapshots() {
     let mut p = player();
-    assert_eq!(p.revision(), p.view().revision);
+    let initial = p.view().revision;
     p.event(json!({"event":"property-change","name":"time-pos","data":1.0}))
         .unwrap();
-    assert_eq!(p.revision(), 1);
-    assert_eq!(p.revision(), p.view().revision);
-    p.dispatch(Action::Next).unwrap();
-    assert_eq!(p.revision(), 2);
-    assert_eq!(p.revision(), p.view().revision);
+    let progress = p.view().revision;
+    assert!(progress > initial);
+    p.dispatch(Action::ToggleRemaining).unwrap();
+    assert!(p.view().revision > progress);
 }

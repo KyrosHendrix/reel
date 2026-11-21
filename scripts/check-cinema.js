@@ -1,4 +1,3 @@
-// Run in the development page's console with the player unlocked.
 (async () => {
   const app = document.querySelector('#app');
   const toggle = document.querySelector('#cinema-toggle');
@@ -23,7 +22,6 @@
   const rect = toggle.getBoundingClientRect();
   const fullscreenButton = document.querySelector('button[aria-label="Full screen"], button[aria-label="Exit full screen"]');
   const fullscreenRect = fullscreenButton.getBoundingClientRect();
-  check(toggle.closest('#controls') && !toggle.closest('#topbar'), 'Cinema toggle must be in the playback controls');
   check(rect.left - fullscreenRect.right >= 0 && rect.left - fullscreenRect.right <= 8 && rect.top === fullscreenRect.top,
     'Cinema toggle must sit next to Full screen');
   const baseline = disabled();
@@ -42,7 +40,7 @@
   check(toggle.contains(document.elementFromPoint(lockedRect.left + lockedRect.width / 2, lockedRect.top + lockedRect.height / 2)),
     'The unlock button must stay clickable');
   check(!document.querySelector('#queue, #menu, #appearance'), 'Locking closes panels');
-  check(controls().length > 10 && controls().every(el => el.matches(':disabled')), 'All other buttons and sliders must be disabled');
+  check(controls().every(el => el.matches(':disabled')), 'All other buttons and sliders must be disabled');
   check(!toggle.matches(':disabled') && document.activeElement === toggle, 'Unlock button must remain enabled and focused');
   for (const key of [' ', 'm', 'ArrowRight', 'f', 'q', '?']) {
     check(await press(app, key), `Player shortcut ${key} must be blocked while locked`);

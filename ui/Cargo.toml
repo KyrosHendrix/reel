@@ -20,5 +20,5 @@ futures-util = "0.3"
 web-sys = { version = "0.3", features = [
   "Window", "Document", "Element", "HtmlElement", "HtmlInputElement",
   "HtmlDialogElement", "KeyboardEvent", "PointerEvent", "WheelEvent",
-  "ClipboardEvent", "DataTransfer", "DomRect", "Storage", "Screen"
+  "ClipboardEvent", "DataTransfer", "DomRect", "ResizeObserver", "Storage", "Screen"
 ] }

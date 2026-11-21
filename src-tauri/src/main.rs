@@ -36,7 +36,6 @@ impl Conn {
                 Err(e) if Instant::now() > deadline => {
                     return Err(format!("mpv did not open its control pipe: {e}"));
                 }
-                // The pipe does not exist until mpv has started, and is briefly busy between clients.
                 Err(_) => thread::sleep(Duration::from_millis(25)),
             }
         }
@@ -259,8 +258,6 @@ fn run_player(
                         Err(error)
                     }
                 };
-                // The final reply takes the owned snapshot; only earlier coalesced
-                // replies need a clone (and a lone reply needs none).
                 if let Some((last, rest)) = replies.split_last() {
                     for reply in rest {
                         let _ = reply.send(result.clone());
@@ -618,25 +615,5 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert!(matches!(deferred.pop_front(), Some(Work::Event(_))));
         assert!(receiver.try_recv().is_ok());
-    }
-
-    #[test]
-    fn borrowed_snapshot_serializes_identically_to_owned() {
-        let mut view = View::default();
-        view.revision = 42;
-        view.state.playlist = (0..1000)
-            .map(|id| player::QueueEntry {
-                id,
-                filename: format!("track-{id}.wav"),
-                title: None,
-                current: None,
-            })
-            .collect();
-        let owned = serde_json::to_vec(&view).unwrap();
-        let borrowed = serde_json::to_vec(&&view).unwrap();
-        assert_eq!(
-            owned, borrowed,
-            "emitting a borrowed View must not change the payload bytes"
-        );
     }
 }

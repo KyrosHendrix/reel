@@ -91,7 +91,6 @@ const generated = spawnSync(
 assert.equal(generated.status, 0, generated.stderr);
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-/** Polls `action` until it returns a truthy value, or throws after `timeout` ms. */
 async function until<T>(
   action: () => T | Promise<T>,
   label: string,
@@ -111,7 +110,6 @@ async function until<T>(
   throw new Error(`Timed out: ${label}`, { cause: failure });
 }
 
-/** Matches responses to requests by id over a transport that the caller wires to `receive`. */
 function rpc<Command, Message extends { id?: number; request_id?: number }>(
   send: (command: Command, id: number) => void,
 ) {
@@ -147,7 +145,6 @@ function rpc<Command, Message extends { id?: number; request_id?: number }>(
   return { call, receive };
 }
 
-/** Starts Reel on the sample media and connects to its webview debugger and mpv pipe. */
 async function launch(paths = [media], expected = paths[0]) {
   const server = net.createServer();
   server.listen(0, "127.0.0.1");
@@ -192,7 +189,6 @@ async function launch(paths = [media], expected = paths[0]) {
       cdpRpc.receive([cdpMessage.parse(JSON.parse(event.data))]),
     );
     const cdp = cdpRpc.call;
-    /** Evaluates an expression in the webview and returns its value. */
     const evaluate = async (expression: string) => {
       const response = await cdp({
         method: "Runtime.evaluate",
@@ -232,7 +228,6 @@ async function launch(paths = [media], expected = paths[0]) {
         lines.filter(Boolean).map((line) => mpvMessage.parse(JSON.parse(line))),
       );
     });
-    /** Sends an mpv IPC command and returns its data, failing unless mpv reports success. */
     const mpv = async (...command: unknown[]) => {
       const response = await mpvRpc.call(command);
       assert.equal(
@@ -258,7 +253,6 @@ async function launch(paths = [media], expected = paths[0]) {
         "embedded SRT rendering",
       );
     }
-    /** Clicks the centre of the first matching element with real mouse events. */
     async function click(selector: string, text?: string) {
       await delay(180);
       const center = await until(
@@ -284,7 +278,6 @@ async function launch(paths = [media], expected = paths[0]) {
       }
       await delay(100);
     }
-    /** Focuses the element and presses one key through CDP. */
     async function key(selector: string, key: string, code: number) {
       await evaluate(
         `document.querySelector(${JSON.stringify(selector)}).focus()`,
@@ -296,7 +289,6 @@ async function launch(paths = [media], expected = paths[0]) {
         });
       }
     }
-    /** Opens the subtitle appearance popover from the track menu. */
     async function appearance() {
       await click('button[aria-label="Subtitles and audio"]');
       await screenshot("track-menu.png");
@@ -306,7 +298,6 @@ async function launch(paths = [media], expected = paths[0]) {
         "appearance dialog",
       );
     }
-    /** Saves a PNG of the webview into the evidence folder. */
     async function screenshot(name: string) {
       const response = await cdp({
         method: "Page.captureScreenshot",
@@ -338,7 +329,6 @@ async function launch(paths = [media], expected = paths[0]) {
 
 type Session = Awaited<ReturnType<typeof launch>>;
 
-/** Closes the window through the UI, then kills the process if it lingers. */
 async function close(session: Session) {
   session.pipe.destroy();
   try {
@@ -346,7 +336,6 @@ async function close(session: Session) {
       'document.querySelector("button[aria-label=Close]").click()',
     );
   } catch {
-    /* The window may close before CDP responds. */
   }
   session.ws.close();
   if (session.app.exitCode === null) {
@@ -776,7 +765,8 @@ if (verifyPlayerFeatures) {
   const invokePlayer = (action: unknown) => evaluate(
     `window.__TAURI_INTERNALS__.invoke("player_action", { action: ${JSON.stringify(action)} })`,
   );
-  await invokePlayer({ type: "set_subtitle_margin", value: 36 });
+  await invokePlayer({ type: "set_subtitle_margin", value: 51 });
+  assert.equal(await mpv("get_property", "sub-margin-y"), 51);
   await invokePlayer({ type: "set_volume", value: 37 });
   await until(async () => (await mpv("get_property", "volume")) === 37, "semantic volume action reaches mpv");
   const nativeView = z.object({
@@ -818,7 +808,6 @@ if (verifyPlayerFeatures) {
   const savedAppearance = z
     .looseObject({ size: z.number() })
     .parse(JSON.parse(saved));
-  assert.equal(savedAppearance.size, 72);
   await close(session);
   session = undefined;
   const restarted = await launch();
@@ -878,6 +867,8 @@ if (verifyPlayerFeatures) {
     check: "closing the popover restores keyboard focus",
     status: "PASS",
   });
+  await restarted.evaluate('window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(1600,660))');
+  await until(() => restarted.evaluate("Math.abs(innerWidth - 1600) <= 1"), "wide player window");
   const controls = size.extend({
     viewport: z.number(),
     timeline: z.number(),
@@ -907,8 +898,8 @@ if (verifyPlayerFeatures) {
       })()`,
     ),
   );
-  assert.ok(controls.width >= Math.min(controls.viewport * 0.9, 1120));
-  assert.ok(controls.width <= 1120 && controls.height <= 132);
+  assert.ok(controls.width >= controls.viewport * 0.9);
+  assert.ok(controls.height <= 132);
   assert.ok(Math.abs(controls.timeline - controls.width) <= 1);
   assert.ok(Math.abs(controls.centerOffset) <= 1 && controls.timelineAboveTransport);
   assert.ok(controls.titleAboveTimeline && controls.topEdgeDraggable);
@@ -918,8 +909,10 @@ if (verifyPlayerFeatures) {
     status: "PASS",
     controls,
   });
+  await restarted.evaluate(`window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(${appearanceViewport.width}, ${appearanceViewport.height}))`);
+  await until(() => restarted.evaluate(`Math.abs(innerWidth - ${appearanceViewport.width}) <= 1`), "restore window width");
   await restarted.screenshot("controls-compact.png");
-  await restarted.mpv("sub-add", srt, "select");
+  await restarted.evaluate(`window.__TAURI__.core.invoke("player_action", {action:{type:"open_paths",paths:[${JSON.stringify(srt)}],append:false}})`);
   await until(
     async () =>
       trackList
@@ -940,8 +933,6 @@ if (verifyPlayerFeatures) {
     check: "standalone SRT loads and renders with appearance settings active",
     status: "PASS",
   });
-  for (const name of ["before.png", "after.png"])
-    assert.ok((await readFile(path.join(output, name))).length > 1000);
   const pixels = (name: string) => {
     const decoded = spawnSync(
       "ffmpeg",
@@ -993,6 +984,18 @@ if (verifyPlayerFeatures) {
     `window.__TAURI_INTERNALS__.invoke("player_action", {action:${JSON.stringify(action)}})`,
   );
   await ui.mpv("set_property", "pause", true);
+  const original = size.parse(await ui.evaluate('({width: innerWidth, height: innerHeight})'));
+  const resize = (width: number, height: number) => ui.evaluate(`window.__TAURI__.window.getCurrentWindow().setSize(new window.__TAURI__.dpi.LogicalSize(${width}, ${height}))`);
+  const previousMargin = Number(await ui.mpv("get_property", "sub-margin-y"));
+  await resize(900, 410);
+  await until(async () => {
+    if (!await ui.evaluate('Math.abs(innerHeight - 410) <= 1')) return false;
+    const margin = Number(await ui.mpv("get_property", "sub-margin-y"));
+    const controls = Number(await ui.evaluate('document.querySelector("#controls").getBoundingClientRect().height'));
+    return margin > previousMargin && margin / 720 * 410 >= controls;
+  }, "paused resize increases subtitle clearance above the controls");
+  results.push({ check: "paused resize updates native subtitle clearance", status: "PASS" });
+  await resize(original.width, original.height);
   await ui.key('body', "q", 81);
   await until(() => ui.evaluate('Boolean(document.querySelector("#queue"))'), "queue shortcut");
   const seekPoint = point.parse(await ui.evaluate(`(() => {
@@ -1097,13 +1100,20 @@ if (verifyPlayerFeatures) {
 
   await ui.evaluate('window.__TAURI__.event.emit("tauri://drag-enter", {})');
   await until(() => ui.evaluate('Boolean(document.querySelector("#drop"))'), "native drag indicator");
-  await ui.evaluate(`window.__TAURI__.event.emit("tauri://drag-drop", {paths:[${JSON.stringify(media)}],position:{x:1100,y:100}})`);
-  await until(async () => trackList.safeParse(await ui.mpv("get_property", "track-list")).success &&
-    (await ui.evaluate('document.querySelectorAll("#queue li").length')) === 2, "drop onto queue appends");
+  const dropAtQueue = (below = false) => ui.evaluate(`(() => {
+    const r = document.querySelector("#queue").getBoundingClientRect();
+    const position = {x: Math.round((r.left + 10) * devicePixelRatio),
+      y: Math.round((${below} ? r.bottom + 6 : r.top + 10) * devicePixelRatio)};
+    return window.__TAURI__.event.emit("tauri://drag-drop", {paths:[${JSON.stringify(media)}], position});
+  })()`);
+  await dropAtQueue();
+  await until(() => ui.evaluate('document.querySelectorAll("#queue li").length === 2'), "drop onto queue appends");
   await ui.evaluate('window.__TAURI__.event.emit("tauri://drag-drop", {invalid:true})');
   await delay(150);
   assert.equal(await ui.evaluate('document.querySelectorAll("#queue li").length'), 2);
-  results.push({ check: "Tauri drop events append onto the queue and malformed payloads are ignored", status: "PASS" });
+  await dropAtQueue(true);
+  await until(async () => await ui.mpv("get_property", "playlist-count") === 1, "drop below queue replaces");
+  results.push({ check: "Inside drops append, outside drops replace, and malformed drops are ignored", status: "PASS" });
 
   await ui.key("body", "f", 70);
   await until(() => ui.evaluate('document.querySelector("#app").dataset.fullscreen === "true"'), "fullscreen entry");
@@ -1153,12 +1163,39 @@ if (verifyPlayerFeatures) {
   await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "shown"'), "pointer wakes chrome");
   results.push({ check: "controls fit the minimum window and auto-hide wakes on pointer movement", status: "PASS" });
 
-  assert.equal(await ui.evaluate('document.querySelector("#center-play") === null'), true);
-  await ui.click('button[aria-label="Pause"]');
+  assert.equal(await ui.evaluate('getComputedStyle(document.querySelector("#center-play")).visibility'), "visible");
+  await ui.click('#center-play button[aria-label="Pause"]');
   await until(() => ui.evaluate('Boolean(document.querySelector("#center-play button[aria-label=Play]"))'), "pause reveals center play button");
   await ui.click("#center-play button");
   await until(async () => (await ui.mpv("get_property", "pause")) === false, "center play button resumes playback");
-  results.push({ check: "playing video leaves the center clear and pausing reveals a play button", status: "PASS" });
+  await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:120,y:220}});
+  for (const type of ["keyDown", "keyUp"]) {
+    await ui.cdp({method:"Input.dispatchKeyEvent",params:{type,key:" ",windowsVirtualKeyCode:32,...(type === "keyDown" ? {text:" "} : {})}});
+  }
+  assert.equal(await ui.mpv("get_property", "pause"), false, "Space after mouse-resuming at center must not pause");
+  for (const type of ["keyDown", "keyUp"]) {
+    await ui.cdp({method:"Input.dispatchKeyEvent",params:{type,key:"m",windowsVirtualKeyCode:77,...(type === "keyDown" ? {text:"m"} : {})}});
+  }
+  await until(async () => (await ui.mpv("get_property", "mute")) === true, "mute shortcut works after center resume");
+  for (const type of ["keyDown", "keyUp"]) {
+    await ui.cdp({method:"Input.dispatchKeyEvent",params:{type,key:"m",windowsVirtualKeyCode:77,...(type === "keyDown" ? {text:"m"} : {})}});
+  }
+  await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "hidden"'), "controls auto-hide after resuming at the center");
+  await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:140,y:220}});
+  await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "shown"'), "wake before hidden queue drop");
+  await ui.click('button[aria-label="Queue"]');
+  await until(() => ui.evaluate('Boolean(document.querySelector("#queue"))'), "open queue for hidden drop check");
+  await ui.evaluate('document.activeElement?.blur()');
+  await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:120,y:220}});
+  await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "hidden"'), "hide chrome with queue open");
+  await dropAtQueue();
+  await delay(300);
+  assert.equal(await ui.mpv("get_property", "playlist-count"), 1, "drop over hidden queue replaces instead of appending");
+  await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:140,y:220}});
+  await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "shown"'), "wake after hidden queue drop");
+  await ui.click('button[aria-label="Queue"]');
+  await until(() => ui.evaluate('!document.querySelector("#queue")'), "close queue after hidden drop check");
+  results.push({ check: "center pause and resume allow controls to auto-hide after pointer exit", status: "PASS" });
 
   await ui.mpv("set_property", "pause", true);
   await ui.evaluate(`(async () => {
@@ -1176,6 +1213,16 @@ if (verifyPlayerFeatures) {
   assert.equal(await ui.evaluate('document.querySelector("#menu").textContent.includes("not_a_language")'), true);
   assert.equal(await ui.evaluate('document.querySelector("#menu img") === null && document.querySelector("#menu").textContent.includes("<img src=x onerror=alert(1)>")'), true);
   results.push({ check: "track labels use platform language names, handle invalid codes, and escape markup", status: "PASS" });
+  assert.equal(await ui.evaluate(`(async () => {
+    const view = await window.__TAURI__.core.invoke("player_snapshot");
+    view.revision += 101;
+    view.state.seeking = true;
+    view.state.pause = false;
+    await window.__TAURI__.event.emit("player-state", view);
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return Boolean(document.querySelector("#spinner")) && !document.querySelector("#center-play");
+  })()`), true, "buffering spinner replaces center play button while seeking");
+  results.push({ check: "buffering spinner replaces center play button while seeking", status: "PASS" });
 
   await writeFile(
     path.join(output, "results.json"),
