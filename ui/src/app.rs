@@ -13,8 +13,8 @@ use reel_model::{
     TrackType, View,
 };
 use reel_ui::{
-    accept_revision, clock, display_title, file_name, pasted_path, record_progress, repeat_label,
-    replaces_preview, shortcut, PointerWake, Shortcut,
+    accept_revision, active_skip, clock, display_title, file_name, pasted_path, record_progress,
+    repeat_label, replaces_preview, shortcut, PointerWake, Shortcut, SkipTarget,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -912,6 +912,35 @@ impl Component for App {
             }
             Msg::Action(Action::TogglePause)
         });
+        let skip_prompt = (has_video
+            && !state.idle_active
+            && !self.cinema
+            && !self.queue
+            && self.panel.is_none()
+            && !self.help
+            && self.scrub.is_none())
+        .then(|| active_skip(state, state.time_pos))
+        .flatten();
+        let skip_action = skip_prompt.map(|prompt| {
+            let duration = state.duration;
+            ctx.link().callback(move |event: MouseEvent| {
+                if event.detail() != 0 {
+                    if let Some(button) = target_element(&event)
+                        .and_then(|target| target.closest("button").ok().flatten())
+                        .and_then(|button| button.dyn_into::<HtmlElement>().ok())
+                    {
+                        let _ = button.blur();
+                    }
+                }
+                match prompt.target {
+                    SkipTarget::Seek(position) => Msg::Action(Action::Seek {
+                        fraction: ((position + 0.05) / duration).clamp(0.0, 1.0),
+                        exact: true,
+                    }),
+                    SkipTarget::NextEpisode => Msg::Action(Action::Next),
+                }
+            })
+        });
         html! {
             <div id="app" data-chrome={if self.chrome.is_visible() { "shown" } else { "hidden" }} data-fullscreen={self.fullscreen.to_string()} data-cinema={self.cinema.then_some("")}
                 onpointermove={ctx.link().callback(|_| Msg::Wake)} onpointerdown={if self.panel.is_some() { dismiss } else { ctx.link().callback(|_| Msg::Wake) }}>
@@ -958,6 +987,12 @@ impl Component for App {
                 if self.queue {
                     <QueuePanel entries={state.playlist.clone()} saved_names={self.view.saved_playlists.clone()} repeat={repeat_label(&state.loop_file, &state.loop_playlist)}
                         show_playlists={self.queue_playlists} on_show_playlists={ctx.link().callback(Msg::QueuePlaylists)} on_action={self.queue_action.clone()}/>
+                }
+                if let (Some(prompt), Some(onclick)) = (skip_prompt, skip_action) {
+                    <button id="skip-segment" class="glass" type="button" {onclick}>
+                        <span>{prompt.label}</span>
+                        <Icon name="next"/>
+                    </button>
                 }
                 {self.controls_view(ctx, playback_title)}
                 if let Some(panel) = self.panel {
