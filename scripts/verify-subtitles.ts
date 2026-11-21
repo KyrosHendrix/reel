@@ -1020,9 +1020,9 @@ if (verifyPlayerFeatures) {
   await (await import("node:fs/promises")).copyFile(media, queueMedia);
   await invoke({ type: "open_paths", paths: [queueMedia], append: true });
   await until(() => ui.evaluate('document.querySelectorAll("#queue li").length === 2'), "native queue rendered");
-  await ui.click('#queue .queue-title', "queue-second.mkv");
+  await ui.click('#queue .queue-title', "queue-second");
   await until(async () => (await ui.mpv("get_property", "path")) === queueMedia, "queue selection");
-  await ui.click('button[aria-label="Remove embedded-srt.mkv from queue"]');
+  await ui.click('button[aria-label="Remove embedded-srt from queue"]');
   await until(() => ui.evaluate('document.querySelectorAll("#queue li").length === 1'), "queue removal");
   await ui.click("#queue .secondary", "Repeat off");
   await until(async () => (await ui.mpv("get_property", "loop-playlist")) === "inf", "queue repeat all");
@@ -1218,10 +1218,14 @@ if (verifyPlayerFeatures) {
     view.revision += 101;
     view.state.seeking = true;
     view.state.pause = false;
+    view.state["media-title"] = "Dexter.Resurrection.S02E02.Fallen.1080p.WEBRip.10Bit.DDP5.1.x265-NeoNoir.mkv";
     await window.__TAURI__.event.emit("player-state", view);
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-    return Boolean(document.querySelector("#spinner")) && !document.querySelector("#center-play");
-  })()`), true, "buffering spinner replaces center play button while seeking");
+    return Boolean(document.querySelector("#spinner")) &&
+      !document.querySelector("#center-play") &&
+      document.querySelector("#playback-title")?.textContent === "Dexter Resurrection · S02E02 · Fallen" &&
+      document.title === "Dexter Resurrection · S02E02 · Fallen - Reel";
+  })()`), true, "buffering spinner replaces center play button while seeking and titles are standardized");
   results.push({ check: "buffering spinner replaces center play button while seeking", status: "PASS" });
 
   await writeFile(
