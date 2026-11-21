@@ -157,7 +157,6 @@ impl QueueStore {
         if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-        // Lock a separate file so atomic replacement of playlists.json keeps the lock intact.
         let lock = File::options()
             .read(true)
             .write(true)
@@ -272,7 +271,6 @@ impl<T: Transport> Player<T> {
     pub(super) fn restore_queue(&mut self) -> Result<(), String> {
         let queue = self.queue.current.clone().available();
         if queue.paths.len() != self.queue.current.paths.len() {
-            // mpv can expand a fallback folder after startup. Keep the saved paths until an edit.
             self.queue.save_state = QueueSaveState::PreserveOfflinePaths;
         }
         self.load_queue(&queue)

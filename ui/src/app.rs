@@ -43,6 +43,7 @@ struct DropPayload {
 #[derive(Deserialize)]
 struct Position {
     x: f64,
+    y: f64,
 }
 
 pub enum Msg {
@@ -59,7 +60,8 @@ pub enum Msg {
     Wake,
     Tick,
     Drop(bool),
-    Files(Vec<String>, f64),
+    Files(Vec<String>, f64, f64),
+    Resize,
     Queue,
     QueuePlaylists(bool),
     Cinema,
@@ -111,6 +113,8 @@ pub struct App {
     hover: Option<f64>,
     fitted: Option<String>,
     margin: f64,
+    controls_margin: Option<f64>,
+    resize_observer: web_sys::ResizeObserver,
 }
 
 fn document() -> web_sys::Document {
@@ -223,8 +227,6 @@ impl App {
         true
     }
 
-    /// Refresh the wake clock. Returns whether this changed visible state
-    /// (hidden controls became shown) and therefore requires a re-render.
     fn wake(&mut self) -> bool {
         self.chrome.wake(now())
     }
@@ -388,7 +390,6 @@ impl App {
             event.prevent_default();
             self.wake();
             match action {
-                // The play button can pause; Space/K can still resume.
                 Shortcut::Player(Action::TogglePause) if !self.view.state.pause => {}
                 Shortcut::Player(action) => {
                     self.send(ctx, action);
@@ -488,7 +489,9 @@ impl Component for App {
                 subscriptions.push(
                     bridge::subscribe::<DropPayload>(
                         "tauri://drag-drop",
-                        link.callback(|p: DropPayload| Msg::Files(p.paths, p.position.x)),
+                        link.callback(|p: DropPayload| {
+                            Msg::Files(p.paths, p.position.x, p.position.y)
+                        }),
                     )
                     .await?,
                 );
@@ -567,6 +570,15 @@ impl Component for App {
             hover: None,
             fitted: None,
             margin: -1.0,
+            controls_margin: None,
+            resize_observer: {
+                let link = ctx.link().clone();
+                let callback = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+                    link.send_message(Msg::Resize)
+                })
+                .into_js_value();
+                web_sys::ResizeObserver::new(callback.unchecked_ref()).unwrap()
+            },
         }
     }
 
@@ -581,6 +593,7 @@ impl Component for App {
                     | Msg::Notice(_)
                     | Msg::ClearNotice
                     | Msg::Tick
+                    | Msg::Resize
                     | Msg::Wake
                     | Msg::WindowState(_, _)
                     | Msg::Fit(_)
@@ -684,7 +697,7 @@ impl Component for App {
                     && now() - self.chrome.last_wake() >= 2200.0
                     && document()
                         .query_selector(
-                            "[data-player-chrome]:hover, [data-player-chrome]:focus-within",
+                            "[data-player-chrome]:hover, [data-player-chrome]:not(#center-play):focus-within, #center-play :focus-visible",
                         )
                         .ok()
                         .flatten()
@@ -696,11 +709,16 @@ impl Component for App {
                 }
             }
             Msg::Drop(value) => self.dropping = value,
-            Msg::Files(paths, x) => {
+            Msg::Resize => self.controls_margin = None,
+            Msg::Files(paths, x, y) => {
                 self.dropping = false;
                 let append = self.queue
+                    && self.chrome.is_visible()
                     && document().get_element_by_id("queue").is_some_and(|e| {
-                        x / window().device_pixel_ratio() >= e.get_bounding_client_rect().left()
+                        let scale = window().device_pixel_ratio();
+                        let rect = e.get_bounding_client_rect();
+                        (rect.left()..rect.right()).contains(&(x / scale))
+                            && (rect.top()..rect.bottom()).contains(&(y / scale))
                     });
                 self.send(ctx, Action::OpenPaths { paths, append });
             }
@@ -788,10 +806,6 @@ impl Component for App {
                 }
             }
             Msg::SurfaceMove(event) => {
-                // Visibility is refreshed by the root `onpointermove` handler
-                // (`Msg::Wake`) that this event bubbles to, so do not wake or
-                // render here. The only work left is drag initiation, which
-                // changes no rendered HTML.
                 if !self.fullscreen
                     && self.press.is_some_and(|(x, y)| {
                         f64::from(event.client_x() - x).hypot(f64::from(event.client_y() - y)) > 6.0
@@ -812,7 +826,17 @@ impl Component for App {
         true
     }
 
-    fn rendered(&mut self, ctx: &Context<Self>, _first: bool) {
+    fn destroy(&mut self, _: &Context<Self>) {
+        self.resize_observer.disconnect();
+    }
+
+    fn rendered(&mut self, ctx: &Context<Self>, first: bool) {
+        if first {
+            for id in ["app", "controls"] {
+                self.resize_observer
+                    .observe(&document().get_element_by_id(id).unwrap());
+            }
+        }
         if self.help {
             if let Some(dialog) = self.help_ref.cast::<HtmlDialogElement>() {
                 if !dialog.open() {
@@ -837,18 +861,20 @@ impl Component for App {
             .iter()
             .any(|t| t.track_type == TrackType::Sub && t.selected == Some(true));
         let margin = if self.chrome.is_visible() && !self.cinema && subtitles {
-            let height = document()
-                .get_element_by_id("controls")
-                .and_then(|e| e.dyn_into::<HtmlElement>().ok())
-                .map(|e| e.offset_height())
-                .unwrap_or(100);
-            let viewport = window()
-                .inner_height()
-                .ok()
-                .and_then(|v| v.as_f64())
-                .unwrap_or(660.0)
-                .max(1.0);
-            ((f64::from(height) + 40.0) / viewport * 720.0).round()
+            *self.controls_margin.get_or_insert_with(|| {
+                let height = document()
+                    .get_element_by_id("controls")
+                    .and_then(|e| e.dyn_into::<HtmlElement>().ok())
+                    .map(|e| e.offset_height())
+                    .unwrap_or(100);
+                let viewport = window()
+                    .inner_height()
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(660.0)
+                    .max(1.0);
+                ((f64::from(height) + 40.0) / viewport * 720.0).round()
+            })
         } else {
             36.0
         };
@@ -873,6 +899,17 @@ impl Component for App {
             ))
             .then_some(Msg::ClosePanel)
         });
+        let toggle_center = ctx.link().callback(|event: MouseEvent| {
+            if event.detail() != 0 {
+                if let Some(button) = target_element(&event)
+                    .and_then(|target| target.closest("button").ok().flatten())
+                    .and_then(|button| button.dyn_into::<HtmlElement>().ok())
+                {
+                    let _ = button.blur();
+                }
+            }
+            Msg::Action(Action::TogglePause)
+        });
         html! {
             <div id="app" data-chrome={if self.chrome.is_visible() { "shown" } else { "hidden" }} data-fullscreen={self.fullscreen.to_string()} data-cinema={self.cinema.then_some("")}
                 onpointermove={ctx.link().callback(|_| Msg::Wake)} onpointerdown={if self.panel.is_some() { dismiss } else { ctx.link().callback(|_| Msg::Wake) }}>
@@ -893,9 +930,14 @@ impl Component for App {
                 if !self.cinema {
                     <div id="playback-scrim" data-player-chrome=""/>
                 }
-                if state.pause && !state.idle_active && !self.cinema {
+                if (has_video || state.pause)
+                    && !state.idle_active
+                    && !self.cinema
+                    && !state.seeking
+                    && !state.paused_for_cache
+                {
                     <div id="center-play" data-player-chrome="">
-                        <IconButton class="play" label="Play" icon="play" onclick={self.action(ctx, Action::TogglePause)}/>
+                        <IconButton class="play" label={if state.pause { "Play" } else { "Pause" }} icon={if state.pause { "play" } else { "pause" }} onclick={toggle_center}/>
                     </div>
                 }
                 if state.seeking || state.paused_for_cache { <div id="spinner" role="status" aria-label="Buffering"><span/></div> }

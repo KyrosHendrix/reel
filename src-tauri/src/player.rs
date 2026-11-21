@@ -104,7 +104,6 @@ impl<T: Transport> Player<T> {
         }
     }
 
-    /// Return the current state revision without building a `View` or cloning state.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -205,15 +204,12 @@ impl<T: Transport> Player<T> {
         Ok(())
     }
 
-    /// mpv marks the playing queue entry with `current`. A missing marker is
-    /// treated as the first entry so we restart instead of requesting a
-    /// predecessor that may not exist.
     fn on_first_queue_entry(&self) -> bool {
         self.state
             .playlist
             .iter()
             .position(|entry| entry.current == Some(true))
-            .map_or(true, |index| index == 0)
+            .is_none_or(|index| index == 0)
     }
 
     fn queue_entry(&mut self, id: i64) -> Result<Option<(usize, bool)>, String> {

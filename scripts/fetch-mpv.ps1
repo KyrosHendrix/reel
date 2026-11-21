@@ -1,4 +1,3 @@
-# Downloads the latest portable mpv build into src-tauri/mpv (the playback engine Reel drives).
 $ErrorActionPreference = 'Stop'
 $dest = Join-Path $PSScriptRoot '..\src-tauri\mpv'
 $release = curl.exe -s -H 'User-Agent: curl' https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest | ConvertFrom-Json
