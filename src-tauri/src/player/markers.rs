@@ -565,10 +565,15 @@ fn episode(stem: &str) -> Option<Episode> {
         };
         rest = inner[close + 1..].trim_start();
     }
-    match parse_episode(rest) {
-        Some(found) if found.series.is_empty() && rest.len() != stem.len() => parse_episode(stem),
-        found => found,
+    let mut found = parse_episode(rest)?;
+    if found.series.is_empty() {
+        found.series = stem[..stem.len() - rest.len()]
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
     }
+    Some(found)
 }
 
 fn parse_episode(stem: &str) -> Option<Episode> {
@@ -951,6 +956,7 @@ mod tests {
             parsed("[SubsPlease] Sousou no Frieren - 06 (1080p) [ABCD1234]")
         );
         assert_eq!(parsed("[Series A] S01E01"), Some(("seriesa".into(), 1, 1)));
+        assert_eq!(parsed("[3x3 Eyes] S01E02"), Some(("3x3eyes".into(), 1, 2)));
         assert_eq!(parsed("Blade Runner - 2049"), None);
         assert_eq!(parsed("Some Movie - 2019 Remaster"), None);
         assert_eq!(parsed("Movie.2019.1080p.x264"), None);
