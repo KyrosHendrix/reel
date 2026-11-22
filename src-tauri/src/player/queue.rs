@@ -280,9 +280,17 @@ impl<T: Transport> Player<T> {
     }
 
     pub(super) fn restore_queue(&mut self) -> Result<(), String> {
-        let queue = self.queue.current.clone().available();
+        let mut queue = self.queue.current.clone().available();
         if queue.paths.len() != self.queue.current.paths.len() {
             self.queue.save_state = QueueSaveState::PreserveOfflinePaths;
+        }
+        if let [only] = queue.paths.as_slice() {
+            if !only.contains("://") {
+                let later = super::markers::later_episodes(Path::new(only));
+                queue
+                    .paths
+                    .extend(later.iter().map(|path| path.to_string_lossy().into_owned()));
+            }
         }
         self.load_queue(&queue)
     }

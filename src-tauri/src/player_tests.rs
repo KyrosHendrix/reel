@@ -201,6 +201,29 @@ fn opening_one_episode_queues_the_later_episodes() {
         })
         .unwrap();
     assert_eq!(loaded(&appended).len(), 1);
+    let queue_path = dir.join("profile").join("queue.json");
+    std::fs::create_dir_all(queue_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &queue_path,
+        serde_json::to_vec(&json!({
+            "paths": [dir.join("Show.S01E02.mkv").to_string_lossy()],
+            "active": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut restored = Player::new(
+        RecordingMpv::default(),
+        queue_path.with_file_name("preferences.json"),
+    );
+    restored.initialize(Vec::new()).unwrap();
+    assert_eq!(
+        loaded(&restored)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        ["Show.S01E02.mkv", "Show.S01E03.mkv"]
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
