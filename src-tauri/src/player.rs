@@ -147,9 +147,17 @@ impl<T: Transport> Player<T> {
         edit_store(
             &self.preferences_path.with_file_name("markers.json"),
             |entries| {
-                if let Some(entry) = entries.get_mut(known.as_str()) {
-                    entry.intro_dismissed = true;
+                let displayed = Markers {
+                    version: 0,
+                    ..markers.clone()
+                };
+                let entry = entries
+                    .entry(known.clone())
+                    .or_insert_with(|| displayed.clone());
+                if (entry.size, entry.modified) != (markers.size, markers.modified) {
+                    *entry = displayed;
                 }
+                entry.intro_dismissed = true;
             },
         )?;
         markers.intro_dismissed = true;
