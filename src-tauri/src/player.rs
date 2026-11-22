@@ -1,7 +1,11 @@
+use markers::{edit_store, later_episodes, Markers};
 use queue::{lock_for_update, read_json_or_default, write_json, QueueStore};
 pub use reel_model::*;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub const OBSERVED: &[&str] = &[
     "path",
@@ -42,6 +46,7 @@ pub struct Player<T> {
     revision: u64,
     preferences_path: PathBuf,
     intro_ranges: BTreeMap<String, IntroRange>,
+    markers: Option<(String, Markers)>,
     queue: QueueStore,
     migrated: bool,
     pub dirty: bool,
@@ -85,6 +90,7 @@ impl<T: Transport> Player<T> {
             revision: 0,
             preferences_path,
             intro_ranges,
+            markers: None,
             queue,
             migrated,
             dirty: false,
@@ -104,7 +110,50 @@ impl<T: Transport> Player<T> {
                 .and_then(|path| self.intro_ranges.get(path))
                 .copied()
                 .filter(|range| !self.state.idle_active && range.valid_for(self.state.duration)),
+            detected_intro: self
+                .current_markers()
+                .filter(|markers| !markers.intro_dismissed)
+                .and_then(|markers| markers.intro)
+                .filter(|range| range.valid_for(self.state.duration)),
+            credits_start: self
+                .current_markers()
+                .and_then(|markers| markers.credits)
+                .filter(|start| *start > 0.0 && *start < self.state.duration),
         }
+    }
+
+    fn current_markers(&self) -> Option<&Markers> {
+        let (media, markers) = self.markers.as_ref()?;
+        (!self.state.idle_active && self.state.path.as_ref() == Some(media)).then_some(markers)
+    }
+
+    pub fn set_markers(&mut self, media: String, markers: Markers) {
+        if self.state.path.as_ref() == Some(&media)
+            && self.markers.as_ref() != Some(&(media.clone(), markers.clone()))
+        {
+            self.markers = Some((media, markers));
+            self.revision += 1;
+        }
+    }
+
+    fn ignore_detected_intro(&mut self, media: String) -> Result<(), String> {
+        if self.state.idle_active || self.state.path.as_deref() != Some(media.as_str()) {
+            return Err("The current video changed".into());
+        }
+        let Some((known, markers)) = self.markers.as_mut().filter(|(known, _)| *known == media)
+        else {
+            return Err("The current video changed".into());
+        };
+        edit_store(
+            &self.preferences_path.with_file_name("markers.json"),
+            |entries| {
+                if let Some(entry) = entries.get_mut(known.as_str()) {
+                    entry.intro_dismissed = true;
+                }
+            },
+        )?;
+        markers.intro_dismissed = true;
+        Ok(())
     }
 
     pub fn progress(&self, state_revision: u64) -> PlaybackProgress {
@@ -306,16 +355,21 @@ impl<T: Transport> Player<T> {
                 return Err("File selection requires the native dialog".into())
             }
             Action::OpenPaths { paths, append } => {
-                let (subtitles, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| {
-                    path.rsplit('.').next().is_some_and(|ext| {
-                        SUBTITLE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
-                    })
-                });
+                let (subtitles, mut media): (Vec<_>, Vec<_>) =
+                    paths.into_iter().partition(|path| {
+                        path.rsplit('.').next().is_some_and(|ext| {
+                            SUBTITLE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+                        })
+                    });
                 if media.is_empty() {
                     for path in subtitles {
                         self.transport.request(json!(["sub-add", path, "select"]))?;
                     }
                 } else {
+                    if !append && media.len() == 1 && !media[0].contains("://") {
+                        let later = later_episodes(Path::new(&media[0]));
+                        media.extend(later.iter().map(|path| path.to_string_lossy().into_owned()));
+                    }
                     if !append {
                         self.persist_resume_before_switch()?;
                         self.queue.begin_replacement();
@@ -550,9 +604,13 @@ impl<T: Transport> Player<T> {
                 self.update_intro_range(path, Some(range))?;
                 notice = Some("Intro timing saved".into());
             }
-            Action::ClearIntro { path } => {
+            Action::ClearIntro { path } if self.intro_ranges.contains_key(&path) => {
                 self.update_intro_range(path, None)?;
                 notice = Some("Intro timing removed".into());
+            }
+            Action::ClearIntro { path } => {
+                self.ignore_detected_intro(path)?;
+                notice = Some("Detected intro ignored".into());
             }
             Action::Screenshot if !self.state.idle_active => {
                 self.transport.request(json!(["screenshot"]))?;
@@ -660,4 +718,5 @@ fn clock(seconds: f64) -> String {
 #[path = "player_tests.rs"]
 mod tests;
 
+pub mod markers;
 mod queue;

@@ -20,45 +20,86 @@ enum SegmentKind {
     Preview,
 }
 
-pub fn active_skip(state: &PlayerState, time: f64) -> Option<SkipPrompt> {
-    active_skip_with_intro(state, time, None)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Markers {
+    pub saved_intro: Option<IntroRange>,
+    pub detected_intro: Option<IntroRange>,
+    pub credits_start: Option<f64>,
 }
 
-pub fn active_skip_with_intro(
+pub fn active_skip(state: &PlayerState, time: f64) -> Option<SkipPrompt> {
+    active_skip_with_markers(state, time, Markers::default())
+}
+
+pub fn active_skip_with_markers(
     state: &PlayerState,
     time: f64,
-    intro_range: Option<IntroRange>,
+    markers: Markers,
 ) -> Option<SkipPrompt> {
     if state.idle_active || !time.is_finite() || state.duration <= 0.0 {
         return None;
     }
-    let intro_range = intro_range.filter(|range| range.valid_for(state.duration));
-    if let Some(range) = intro_range.filter(|range| (range.start..range.end).contains(&time)) {
+    let valid = |range: &IntroRange| range.valid_for(state.duration);
+    let saved = markers.saved_intro.filter(valid);
+    let detected = markers
+        .detected_intro
+        .filter(valid)
+        .filter(|_| saved.is_none() && !has_labeled_intro(state));
+    if let Some(range) = saved
+        .or(detected)
+        .filter(|range| (range.start..range.end).contains(&time))
+    {
         return Some(SkipPrompt {
             label: "Skip intro",
             target: SkipTarget::Seek(range.end),
         });
     }
+    if let Some(prompt) = chapter_prompt(state, time, saved.is_some()) {
+        return Some(prompt);
+    }
+    markers
+        .credits_start
+        .filter(|&start| start > 0.0 && start < state.duration && time >= start)
+        .filter(|_| has_next_episode(state))
+        .map(|_| SkipPrompt {
+            label: "Next episode",
+            target: SkipTarget::NextEpisode,
+        })
+}
 
-    let ChapterAt {
-        start,
-        title,
-        next_start,
-    } = chapter_at(state, time)?;
-    let title = title?;
-    let end = next_start.unwrap_or(state.duration);
-    let len = end - start;
+fn has_labeled_intro(state: &PlayerState) -> bool {
+    state.chapter_list.iter().any(|chapter| {
+        segment_at(state, chapter.time).is_some_and(|(kind, _)| kind == SegmentKind::Intro)
+    })
+}
+
+fn segment_at(state: &PlayerState, time: f64) -> Option<(SegmentKind, ChapterAt<'_>)> {
+    let chapter = chapter_at(state, time)?;
+    let title = chapter.title?;
+    let end = chapter.next_start.unwrap_or(state.duration);
+    let len = end - chapter.start;
     if len < 2.0 {
         return None;
     }
+    let kind = classify_chapter(
+        title,
+        chapter.start,
+        len,
+        state.duration,
+        chapter.next_start.is_some(),
+    )?;
+    Some((kind, chapter))
+}
 
-    let kind = classify_chapter(title, start, len, state.duration, next_start.is_some())?;
+fn chapter_prompt(state: &PlayerState, time: f64, saved_intro: bool) -> Option<SkipPrompt> {
+    let (kind, chapter) = segment_at(state, time)?;
+    let next_start = chapter.next_start;
     match kind {
         SegmentKind::Recap => next_start.map(|next| SkipPrompt {
             label: "Skip recap",
             target: SkipTarget::Seek(next),
         }),
-        SegmentKind::Intro if intro_range.is_none() => next_start.map(|next| SkipPrompt {
+        SegmentKind::Intro if !saved_intro => next_start.map(|next| SkipPrompt {
             label: "Skip intro",
             target: SkipTarget::Seek(next),
         }),
@@ -479,6 +520,80 @@ mod tests {
         );
     }
 
+    fn saved(intro: IntroRange) -> Markers {
+        Markers {
+            saved_intro: Some(intro),
+            ..Markers::default()
+        }
+    }
+
+    #[test]
+    fn detected_markers_cover_generic_chapters_and_yield_to_labels() {
+        let detected = Markers {
+            detected_intro: Some(IntroRange {
+                start: 92.2,
+                end: 190.9,
+            }),
+            credits_start: Some(3285.7),
+            ..Markers::default()
+        };
+        let generic = state_with(
+            vec![
+                chapter(0.0, "Scene 1"),
+                chapter(100.0, "Scene 2"),
+                chapter(191.0, "Scene 3"),
+            ],
+            3332.0,
+            2,
+            0,
+        );
+        assert_eq!(active_skip_with_markers(&generic, 92.0, detected), None);
+        assert_eq!(
+            active_skip_with_markers(&generic, 120.0, detected),
+            Some(SkipPrompt {
+                label: "Skip intro",
+                target: SkipTarget::Seek(190.9),
+            })
+        );
+        assert_eq!(active_skip_with_markers(&generic, 3000.0, detected), None);
+        assert_eq!(
+            active_skip_with_markers(&generic, 3300.0, detected),
+            Some(SkipPrompt {
+                label: "Next episode",
+                target: SkipTarget::NextEpisode,
+            })
+        );
+        let last_episode = state_with(generic.chapter_list.clone(), 3332.0, 2, 1);
+        assert_eq!(
+            active_skip_with_markers(&last_episode, 3300.0, detected),
+            None
+        );
+        let labeled = state_with(
+            vec![
+                chapter(0.0, "Scene 1"),
+                chapter(100.0, "Intro"),
+                chapter(191.0, "Scene 2"),
+            ],
+            3332.0,
+            1,
+            0,
+        );
+        assert_eq!(active_skip_with_markers(&labeled, 95.0, detected), None);
+        assert_eq!(
+            active_skip_with_markers(&labeled, 120.0, detected),
+            Some(SkipPrompt {
+                label: "Skip intro",
+                target: SkipTarget::Seek(191.0),
+            })
+        );
+        let mut overridden = detected;
+        overridden.saved_intro = Some(IntroRange {
+            start: 10.0,
+            end: 40.0,
+        });
+        assert_eq!(active_skip_with_markers(&generic, 120.0, overridden), None);
+    }
+
     #[test]
     fn saved_intro_shows_a_prompt_with_generic_or_missing_chapters() {
         let intro = IntroRange {
@@ -496,15 +611,15 @@ mod tests {
             let state = state_with(chapters, 3332.0, 1, 0);
             let chapter_range = (!state.chapter_list.is_empty()).then_some(intro);
             assert_eq!(intro_from_current_chapter(&state, 120.954), chapter_range);
-            assert_eq!(active_skip_with_intro(&state, 99.9, Some(intro)), None);
+            assert_eq!(active_skip_with_markers(&state, 99.9, saved(intro)), None);
             assert_eq!(
-                active_skip_with_intro(&state, 120.954, Some(intro)),
+                active_skip_with_markers(&state, 120.954, saved(intro)),
                 Some(SkipPrompt {
                     label: "Skip intro",
                     target: SkipTarget::Seek(191.0),
                 })
             );
-            assert_eq!(active_skip_with_intro(&state, 191.0, Some(intro)), None);
+            assert_eq!(active_skip_with_markers(&state, 191.0, saved(intro)), None);
         }
     }
 
@@ -525,9 +640,9 @@ mod tests {
             start: 10.0,
             end: 80.0,
         };
-        assert_eq!(active_skip_with_intro(&state, 85.0, Some(intro)), None);
+        assert_eq!(active_skip_with_markers(&state, 85.0, saved(intro)), None);
         assert_eq!(
-            active_skip_with_intro(&state, 250.0, Some(intro)),
+            active_skip_with_markers(&state, 250.0, saved(intro)),
             Some(SkipPrompt {
                 label: "Skip credits",
                 target: SkipTarget::Seek(280.0),

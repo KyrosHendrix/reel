@@ -13,9 +13,9 @@ use reel_model::{
     SubtitleAppearance, TrackType, View,
 };
 use reel_ui::{
-    accept_revision, active_skip_with_intro, clock, display_title, file_name,
+    accept_revision, active_skip_with_markers, clock, display_title, file_name,
     intro_from_current_chapter, pasted_path, record_progress, repeat_label, replaces_preview,
-    shortcut, PointerWake, Shortcut, SkipTarget,
+    shortcut, Markers, PointerWake, Shortcut, SkipTarget,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -955,7 +955,17 @@ impl Component for App {
             && self.panel.is_none()
             && !self.help
             && self.scrub.is_none())
-        .then(|| active_skip_with_intro(state, state.time_pos, self.view.intro_range))
+        .then(|| {
+            active_skip_with_markers(
+                state,
+                state.time_pos,
+                Markers {
+                    saved_intro: self.view.intro_range,
+                    detected_intro: self.view.detected_intro,
+                    credits_start: self.view.credits_start,
+                },
+            )
+        })
         .flatten();
         let skip_action = skip_prompt.map(|prompt| {
             let duration = state.duration;
@@ -1341,7 +1351,10 @@ impl App {
         };
         let position = self.intro_position();
         let saved = self.view.intro_range;
-        let start = self.intro_start.or_else(|| saved.map(|range| range.start));
+        let detected = self.view.detected_intro.filter(|_| saved.is_none());
+        let start = self
+            .intro_start
+            .or_else(|| saved.or(detected).map(|range| range.start));
         let chapter = position.and_then(|time| intro_from_current_chapter(state, time));
         let marked = start
             .zip(position)
@@ -1360,6 +1373,8 @@ impl App {
             format!("Intro start marked at {}", clock(start))
         } else if let Some(range) = saved {
             format!("Saved intro {}–{}", clock(range.start), clock(range.end))
+        } else if let Some(range) = detected {
+            format!("Detected intro {}–{}", clock(range.start), clock(range.end))
         } else {
             "Intro timing".into()
         };
@@ -1377,9 +1392,9 @@ impl App {
                 <button role="menuitem" disabled={marked.is_none()} onclick={marked.map(save)}>
                     {"Mark intro end"}
                 </button>
-                if saved.is_some() {
+                if saved.is_some() || detected.is_some() {
                     <button role="menuitem" onclick={self.choose(ctx, Action::ClearIntro { path: path.clone() })}>
-                        {"Clear saved intro"}
+                        {if saved.is_some() { "Clear saved intro" } else { "Ignore detected intro" }}
                     </button>
                 }
             </>

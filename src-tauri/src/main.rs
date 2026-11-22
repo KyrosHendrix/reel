@@ -82,6 +82,7 @@ enum Work {
     Action(Action, Reply),
     Event(Value),
     ExportPlaylist(Option<String>, Option<std::path::PathBuf>, Reply),
+    Markers(String, player::markers::Markers),
     Shutdown(mpsc::Sender<()>),
 }
 
@@ -172,8 +173,22 @@ impl Engine {
             .filter(|arg| !arg.starts_with("--"))
             .collect();
         let preferences_path = config_root.join("preferences.json");
+        let marker_sender = sender.clone();
+        let analyzer = player::markers::spawn_analyzer(
+            exe.clone(),
+            preferences_path.with_file_name("markers.json"),
+            move |media, markers| {
+                let _ = marker_sender.send(Work::Markers(media, markers));
+            },
+        );
         thread::spawn(move || {
-            run_player(Player::new(conn, preferences_path), receiver, handle, files)
+            run_player(
+                Player::new(conn, preferences_path),
+                receiver,
+                handle,
+                files,
+                analyzer,
+            )
         });
         Ok(Engine {
             sender,
@@ -201,6 +216,7 @@ fn run_player(
     receiver: mpsc::Receiver<Work>,
     app: AppHandle,
     files: Vec<String>,
+    analyzer: mpsc::Sender<String>,
 ) {
     if let Err(error) = player.initialize(files) {
         let _ = app.emit("player-notice", error);
@@ -209,6 +225,7 @@ fn run_player(
     let mut last_save = Instant::now();
     let mut state_revision = player.revision();
     let mut save_failed = false;
+    let mut analyzed_path = None;
     let mut save_preferences = |player: &mut Player<Conn>| match player.save() {
         Ok(()) => save_failed = false,
         Err(error) if !save_failed => {
@@ -304,6 +321,14 @@ fn run_player(
                 };
                 let _ = reply.send(result);
             }
+            Ok(Work::Markers(media, markers)) => {
+                let previous = player.revision();
+                player.set_markers(media, markers);
+                if player.revision() != previous {
+                    state_revision = player.revision();
+                    let _ = app.emit("player-state", player.view());
+                }
+            }
             Ok(Work::Shutdown(reply)) => {
                 save_preferences(&mut player);
                 player.shutdown();
@@ -312,6 +337,12 @@ fn run_player(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if player.state.path != analyzed_path {
+            analyzed_path = player.state.path.clone();
+            if let Some(media) = &analyzed_path {
+                let _ = analyzer.send(media.clone());
+            }
         }
         if last_save.elapsed() >= Duration::from_millis(300) {
             save_preferences(&mut player);
