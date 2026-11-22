@@ -1,7 +1,7 @@
-use queue::{write_json, QueueStore};
+use queue::{lock_for_update, read_json_or_default, write_json, QueueStore};
 pub use reel_model::*;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 pub const OBSERVED: &[&str] = &[
     "path",
@@ -41,6 +41,7 @@ pub struct Player<T> {
     pub preferences: Preferences,
     revision: u64,
     preferences_path: PathBuf,
+    intro_ranges: BTreeMap<String, IntroRange>,
     queue: QueueStore,
     migrated: bool,
     pub dirty: bool,
@@ -74,12 +75,16 @@ impl<T: Transport> Player<T> {
             100.0
         };
         let queue = QueueStore::read(preferences_path.with_file_name("queue.json"));
+        let intro_ranges =
+            read_json_or_default(&preferences_path.with_file_name("intro-ranges.json"))
+                .unwrap_or_default();
         Self {
             transport,
             state: PlayerState::default(),
             preferences,
             revision: 0,
             preferences_path,
+            intro_ranges,
             queue,
             migrated,
             dirty: false,
@@ -92,6 +97,13 @@ impl<T: Transport> Player<T> {
             state: self.state.clone(),
             preferences: self.preferences.clone(),
             saved_playlists: self.queue.names.clone(),
+            intro_range: self
+                .state
+                .path
+                .as_ref()
+                .and_then(|path| self.intro_ranges.get(path))
+                .copied()
+                .filter(|range| !self.state.idle_active && range.valid_for(self.state.duration)),
         }
     }
 
@@ -167,6 +179,30 @@ impl<T: Transport> Player<T> {
         }
         write_json(&self.preferences_path, &self.preferences)?;
         self.dirty = false;
+        Ok(())
+    }
+
+    fn update_intro_range(
+        &mut self,
+        media: String,
+        range: Option<IntroRange>,
+    ) -> Result<(), String> {
+        if self.state.idle_active || self.state.path.as_deref() != Some(media.as_str()) {
+            return Err("The current video changed".into());
+        }
+        if range.is_some_and(|range| !range.valid_for(self.state.duration)) {
+            return Err("The intro must end after its start and before the video ends".into());
+        }
+        let path = self.preferences_path.with_file_name("intro-ranges.json");
+        let _lock = lock_for_update(&path)?;
+        let mut ranges: BTreeMap<String, IntroRange> = read_json_or_default(&path)?;
+        if let Some(range) = range {
+            ranges.insert(media, range);
+        } else {
+            ranges.remove(&media);
+        }
+        write_json(&path, &ranges)?;
+        self.intro_ranges = ranges;
         Ok(())
     }
 
@@ -509,6 +545,14 @@ impl<T: Transport> Player<T> {
                     (current.as_i64().unwrap_or(0) + 90).rem_euclid(360)
                 };
                 self.set("video-rotate", json!(angle))?;
+            }
+            Action::SaveIntro { path, range } => {
+                self.update_intro_range(path, Some(range))?;
+                notice = Some("Intro timing saved".into());
+            }
+            Action::ClearIntro { path } => {
+                self.update_intro_range(path, None)?;
+                notice = Some("Intro timing removed".into());
             }
             Action::Screenshot if !self.state.idle_active => {
                 self.transport.request(json!(["screenshot"]))?;

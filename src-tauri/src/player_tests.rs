@@ -54,6 +54,58 @@ fn set_position(p: &mut Player<RecordingMpv>, position: f64, duration: f64) {
 }
 
 #[test]
+fn intro_ranges_persist_for_each_video_and_can_be_cleared() {
+    let mut p = player();
+    let first = "episode-1.mkv";
+    let second = "episode-2.mkv";
+    let range = IntroRange {
+        start: 100.0,
+        end: 191.0,
+    };
+    p.state.idle_active = false;
+    set_position(&mut p, 120.0, 3000.0);
+    p.state.path = Some(first.into());
+    p.dispatch(Action::SaveIntro {
+        path: first.into(),
+        range,
+    })
+    .unwrap();
+    assert_eq!(p.view().intro_range, Some(range));
+
+    let mut reopened = Player::new(RecordingMpv::default(), p.preferences_path.clone());
+    reopened.state = p.state.clone();
+    assert_eq!(reopened.view().intro_range, Some(range));
+    reopened.state.path = Some(second.into());
+    assert_eq!(reopened.view().intro_range, None);
+    assert!(reopened
+        .dispatch(Action::ClearIntro { path: first.into() })
+        .is_err());
+    assert!(reopened
+        .dispatch(Action::SaveIntro {
+            path: second.into(),
+            range: IntroRange {
+                start: 100.0,
+                end: 3001.0
+            },
+        })
+        .is_err());
+    reopened
+        .dispatch(Action::SaveIntro {
+            path: second.into(),
+            range,
+        })
+        .unwrap();
+
+    p.dispatch(Action::ClearIntro { path: first.into() })
+        .unwrap();
+    let mut cleared = Player::new(RecordingMpv::default(), p.preferences_path.clone());
+    cleared.state = p.state.clone();
+    assert_eq!(cleared.view().intro_range, None);
+    cleared.state.path = Some(second.into());
+    assert_eq!(cleared.view().intro_range, Some(range));
+}
+
+#[test]
 fn next_updates_resume_before_switching_at_the_playback_boundaries() {
     for (position, duration, command) in [
         (9.0, 120.0, "delete-watch-later-config"),
