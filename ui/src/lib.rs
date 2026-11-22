@@ -6,7 +6,8 @@ use reel_model::{Action, PlaybackProgress, TrackType, View};
 use serde_json::Value;
 
 pub use skip::{
-    active_skip, active_skip_with_intro, intro_from_current_chapter, SkipPrompt, SkipTarget,
+    active_skip, active_skip_with_markers, intro_from_current_chapter, Markers, SkipPrompt,
+    SkipTarget,
 };
 pub use title::display_title;
 

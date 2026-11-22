@@ -280,6 +280,10 @@ pub struct View {
     pub saved_playlists: Arc<[String]>,
     #[serde(default)]
     pub intro_range: Option<IntroRange>,
+    #[serde(default)]
+    pub detected_intro: Option<IntroRange>,
+    #[serde(default)]
+    pub credits_start: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]

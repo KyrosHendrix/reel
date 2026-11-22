@@ -106,6 +106,105 @@ fn intro_ranges_persist_for_each_video_and_can_be_cleared() {
 }
 
 #[test]
+fn detected_markers_reach_the_view_and_can_be_ignored() {
+    let mut p = player();
+    let media = "episode-3.mkv";
+    let detected = Markers {
+        intro: Some(IntroRange {
+            start: 92.2,
+            end: 190.9,
+        }),
+        credits: Some(3285.7),
+        ..Markers::default()
+    };
+    p.state.idle_active = false;
+    set_position(&mut p, 120.0, 3332.0);
+    p.set_markers("other.mkv".into(), detected.clone());
+    assert_eq!(p.view().detected_intro, None);
+    p.state.path = Some(media.into());
+    let revision = p.revision();
+    p.set_markers(media.into(), detected.clone());
+    assert!(p.revision() > revision);
+    assert_eq!(p.view().detected_intro, detected.intro);
+    assert_eq!(p.view().credits_start, Some(3285.7));
+    let store = p.preferences_path.with_file_name("markers.json");
+    markers::edit_store(&store, |entries| {
+        entries.insert(media.into(), detected.clone());
+    })
+    .unwrap();
+    p.dispatch(Action::ClearIntro { path: media.into() })
+        .unwrap();
+    assert_eq!(p.view().detected_intro, None);
+    assert_eq!(p.view().credits_start, Some(3285.7));
+    let saved: BTreeMap<String, Markers> = read_json_or_default(&store).unwrap();
+    assert!(saved[media].intro_dismissed);
+    p.state.path = Some("other.mkv".into());
+    assert!(p
+        .dispatch(Action::ClearIntro { path: media.into() })
+        .is_err());
+}
+
+#[test]
+fn opening_one_episode_queues_the_later_episodes() {
+    let dir = std::env::temp_dir().join(format!("reel-autoqueue-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "Show.S01E01.mkv",
+        "Show.S01E02.mkv",
+        "Show.S01E03.mkv",
+        "Movie.2020.mkv",
+    ] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+    let loaded = |p: &Player<RecordingMpv>| {
+        p.transport
+            .commands
+            .iter()
+            .filter(|command| command[0] == "loadfile")
+            .map(|command| {
+                let path = command[1].as_str().unwrap();
+                let name = Path::new(path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                (name, command[2].as_str().unwrap().to_string())
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut p = player();
+    p.dispatch(Action::OpenPaths {
+        paths: vec![dir.join("Show.S01E02.mkv").to_string_lossy().into_owned()],
+        append: false,
+    })
+    .unwrap();
+    assert_eq!(
+        loaded(&p),
+        [
+            ("Show.S01E02.mkv".to_string(), "replace".to_string()),
+            ("Show.S01E03.mkv".to_string(), "append-play".to_string()),
+        ]
+    );
+    let mut movie = player();
+    movie
+        .dispatch(Action::OpenPaths {
+            paths: vec![dir.join("Movie.2020.mkv").to_string_lossy().into_owned()],
+            append: false,
+        })
+        .unwrap();
+    assert_eq!(loaded(&movie).len(), 1);
+    let mut appended = player();
+    appended
+        .dispatch(Action::OpenPaths {
+            paths: vec![dir.join("Show.S01E01.mkv").to_string_lossy().into_owned()],
+            append: true,
+        })
+        .unwrap();
+    assert_eq!(loaded(&appended).len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn next_updates_resume_before_switching_at_the_playback_boundaries() {
     for (position, duration, command) in [
         (9.0, 120.0, "delete-watch-later-config"),
