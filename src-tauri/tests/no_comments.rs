@@ -21,6 +21,7 @@ struct Violation {
     kind: &'static str,
 }
 
+#[derive(Clone, Copy)]
 struct Cursor<'a> {
     chars: &'a [char],
     index: usize,
@@ -112,7 +113,32 @@ fn language_for_path(path: &Path) -> Option<Language> {
     }
 }
 
+fn decode_utf16(bytes: &[u8], combine: fn([u8; 2]) -> u16) -> Result<String, String> {
+    if bytes.len() % 2 != 0 {
+        return Err("UTF-16 stream has an odd number of bytes".to_string());
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| combine([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16(&units).map_err(|error| error.to_string())
+}
+
+fn decode_source(bytes: &[u8]) -> Result<String, String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(rest.to_vec()).map_err(|error| error.to_string());
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, u16::from_le_bytes);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, u16::from_be_bytes);
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string())
+}
+
 fn scan_source(source: &str, language: Language) -> Vec<Violation> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let chars: Vec<char> = source.chars().collect();
     scan_chars(&chars, language, 1, 1)
 }
@@ -203,31 +229,105 @@ fn try_rust_char_literal(cursor: &mut Cursor<'_>, prev_is_ident: bool) -> bool {
     }
 }
 
+fn skip_rust_attr_whitespace(cursor: &Cursor<'_>, mut offset: usize) -> usize {
+    while cursor.peek_at(offset).is_some_and(char::is_whitespace) {
+        offset += 1;
+    }
+    offset
+}
+
+fn rust_attr_ident_end(cursor: &Cursor<'_>, offset: usize, name: &str) -> Option<usize> {
+    let mut end = if cursor.peek_at(offset) == Some('r') && cursor.peek_at(offset + 1) == Some('#')
+    {
+        offset + 2
+    } else {
+        offset
+    };
+    for expected in name.chars() {
+        if cursor.peek_at(end) != Some(expected) {
+            return None;
+        }
+        end += 1;
+    }
+    if cursor.peek_at(end).is_some_and(is_rust_ident_char) {
+        return None;
+    }
+    Some(end)
+}
+
+fn try_rust_quoted_literal(cursor: &mut Cursor<'_>, prev_is_ident: bool) -> bool {
+    if try_rust_raw_string(cursor, prev_is_ident) || try_rust_char_literal(cursor, prev_is_ident) {
+        return true;
+    }
+    match (cursor.peek(), cursor.peek_at(1)) {
+        (Some('"'), _) => {}
+        (Some('b' | 'c'), Some('"')) if !prev_is_ident => {
+            cursor.bump();
+        }
+        _ => return false,
+    }
+    cursor.bump();
+    while let Some(ch) = cursor.bump() {
+        if ch == '\\' {
+            cursor.bump();
+        } else if ch == '"' {
+            break;
+        }
+    }
+    true
+}
+
+fn rust_attr_item_is_doc(cursor: &Cursor<'_>, offset: usize) -> bool {
+    let offset = skip_rust_attr_whitespace(cursor, offset);
+    if let Some(end) = rust_attr_ident_end(cursor, offset, "doc") {
+        let end = skip_rust_attr_whitespace(cursor, end);
+        return !(cursor.peek_at(end) == Some(':') && cursor.peek_at(end + 1) == Some(':'));
+    }
+    let Some(after_name) = rust_attr_ident_end(cursor, offset, "cfg_attr") else {
+        return false;
+    };
+    let offset = skip_rust_attr_whitespace(cursor, after_name);
+    if cursor.peek_at(offset) != Some('(') {
+        return false;
+    }
+    let mut tokens = *cursor;
+    tokens.bump_n(offset + 1);
+    let mut nesting = 0usize;
+    let mut prev_is_ident = false;
+    while let Some(ch) = tokens.peek() {
+        if try_rust_quoted_literal(&mut tokens, prev_is_ident) {
+            prev_is_ident = false;
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => nesting += 1,
+            ')' | ']' | '}' => {
+                if nesting == 0 {
+                    return false;
+                }
+                nesting -= 1;
+            }
+            ',' if nesting == 0 && rust_attr_item_is_doc(&tokens, 1) => return true,
+            _ => {}
+        }
+        tokens.bump();
+        prev_is_ident = is_rust_ident_char(ch);
+    }
+    false
+}
+
 fn is_rust_doc_attribute(cursor: &Cursor<'_>) -> bool {
     if cursor.peek() != Some('#') {
         return false;
     }
-    let mut offset = 1;
-    while cursor.peek_at(offset).is_some_and(char::is_whitespace) {
-        offset += 1;
-    }
+    let mut offset = skip_rust_attr_whitespace(cursor, 1);
     if cursor.peek_at(offset) == Some('!') {
-        offset += 1;
-        while cursor.peek_at(offset).is_some_and(char::is_whitespace) {
-            offset += 1;
-        }
+        offset = skip_rust_attr_whitespace(cursor, offset + 1);
     }
     if cursor.peek_at(offset) != Some('[') {
         return false;
     }
-    offset += 1;
-    while cursor.peek_at(offset).is_some_and(char::is_whitespace) {
-        offset += 1;
-    }
-    let matches_doc = cursor.peek_at(offset) == Some('d')
-        && cursor.peek_at(offset + 1) == Some('o')
-        && cursor.peek_at(offset + 2) == Some('c');
-    matches_doc && !cursor.peek_at(offset + 3).is_some_and(is_rust_ident_char)
+    rust_attr_item_is_doc(cursor, offset + 1)
 }
 
 fn scan_rust(chars: &[char], line: usize, column: usize) -> Vec<Violation> {
@@ -236,28 +336,7 @@ fn scan_rust(chars: &[char], line: usize, column: usize) -> Vec<Violation> {
     let mut prev_is_ident = false;
 
     while let Some(ch) = cursor.peek() {
-        if try_rust_raw_string(&mut cursor, prev_is_ident) {
-            prev_is_ident = false;
-            continue;
-        }
-        if ch == '"'
-            || (matches!(ch, 'b' | 'c') && !prev_is_ident && cursor.peek_at(1) == Some('"'))
-        {
-            if ch != '"' {
-                cursor.bump();
-            }
-            cursor.bump();
-            while let Some(next) = cursor.bump() {
-                if next == '\\' {
-                    cursor.bump();
-                } else if next == '"' {
-                    break;
-                }
-            }
-            prev_is_ident = false;
-            continue;
-        }
-        if try_rust_char_literal(&mut cursor, prev_is_ident) {
+        if try_rust_quoted_literal(&mut cursor, prev_is_ident) {
             prev_is_ident = false;
             continue;
         }
@@ -406,11 +485,40 @@ fn try_js_regex(cursor: &mut Cursor<'_>) -> bool {
     false
 }
 
+fn js_keyword_opens_control_paren(word: &str) -> bool {
+    matches!(word, "if" | "while" | "for" | "with")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsBrace {
+    Object,
+    Statement,
+    ExpressionBody,
+}
+
+enum JsParen {
+    Control,
+    Expression,
+    Function(JsBrace),
+}
+
 fn scan_js(chars: &[char], line: usize, column: usize) -> Vec<Violation> {
     let mut cursor = Cursor::new(chars, line, column);
     let mut violations = Vec::new();
     let mut template_brace_depths = Vec::new();
+    let mut parens = Vec::new();
+    let mut braces = Vec::new();
+    let mut brackets = 0usize;
+    let mut classes = Vec::new();
+    let mut cases = Vec::new();
     let mut regex_allowed = true;
+    let mut statement_start = true;
+    let mut next_brace = JsBrace::Statement;
+    let mut pending_function = None;
+    let mut pending_control = false;
+    let mut pending_label = false;
+    let mut member_name = false;
+    let mut token_line = line;
 
     while let Some(ch) = cursor.peek() {
         if cursor.starts_with("//") {
@@ -438,6 +546,17 @@ fn scan_js(chars: &[char], line: usize, column: usize) -> Vec<Violation> {
             }
             continue;
         }
+        if ch.is_whitespace() {
+            cursor.bump();
+            continue;
+        }
+        let after_control = std::mem::take(&mut pending_control);
+        let after_label = std::mem::take(&mut pending_label);
+        let after_member_access = std::mem::take(&mut member_name);
+        let at_statement_start = std::mem::take(&mut statement_start);
+        let brace = std::mem::replace(&mut next_brace, JsBrace::Object);
+        let follows_line_break = cursor.line > std::mem::replace(&mut token_line, cursor.line);
+        let depth = parens.len() + braces.len() + brackets + template_brace_depths.len();
         if ch == '\'' || ch == '"' {
             let quote = ch;
             cursor.bump();
@@ -460,11 +579,48 @@ fn scan_js(chars: &[char], line: usize, column: usize) -> Vec<Violation> {
             regex_allowed = false;
             continue;
         }
+        if ch == '(' {
+            cursor.bump();
+            let paren = if let Some(body) = pending_function.take() {
+                JsParen::Function(body)
+            } else if after_control {
+                JsParen::Control
+            } else {
+                JsParen::Expression
+            };
+            parens.push(paren);
+            regex_allowed = true;
+            continue;
+        }
+        if ch == ')' {
+            cursor.bump();
+            let paren = parens.pop();
+            statement_start = matches!(paren, Some(JsParen::Control));
+            regex_allowed = statement_start;
+            next_brace = match paren {
+                Some(JsParen::Control) => JsBrace::Statement,
+                Some(JsParen::Function(body)) => body,
+                _ => JsBrace::Statement,
+            };
+            continue;
+        }
         if ch == '{' {
             cursor.bump();
             if let Some(depth) = template_brace_depths.last_mut() {
                 *depth += 1;
             }
+            let brace = if classes.last().is_some_and(|&(level, _)| level == depth) {
+                classes.pop().unwrap().1
+            } else {
+                brace
+            };
+            braces.push(brace);
+            statement_start = brace != JsBrace::Object;
+            next_brace = if statement_start {
+                JsBrace::Statement
+            } else {
+                JsBrace::Object
+            };
             regex_allowed = true;
             continue;
         }
@@ -482,16 +638,55 @@ fn scan_js(chars: &[char], line: usize, column: usize) -> Vec<Violation> {
                 }
                 *depth -= 1;
             }
-            regex_allowed = true;
+            statement_start = braces.pop() == Some(JsBrace::Statement);
+            regex_allowed = statement_start;
+            if statement_start {
+                next_brace = JsBrace::Statement;
+            }
             continue;
         }
         if is_js_ident_start(ch) {
+            let can_start_statement = at_statement_start || (follows_line_break && !regex_allowed);
             let mut word = String::new();
             while let Some(c) = cursor.peek().filter(|&c| is_js_ident_continue(c)) {
                 word.push(c);
                 cursor.bump();
             }
+            if after_member_access {
+                regex_allowed = false;
+                continue;
+            }
             regex_allowed = js_keyword_allows_regex(&word);
+            if !regex_allowed {
+                next_brace = JsBrace::Statement;
+            }
+            pending_control =
+                js_keyword_opens_control_paren(&word) || (after_control && word == "await");
+            pending_label = at_statement_start;
+            let body = if can_start_statement {
+                JsBrace::Statement
+            } else {
+                JsBrace::ExpressionBody
+            };
+            match word.as_str() {
+                "function" => pending_function = Some(body),
+                "class" => classes.push((depth, body)),
+                "case" | "default"
+                    if can_start_statement
+                        && braces.last().is_some_and(|brace| *brace != JsBrace::Object) =>
+                {
+                    cases.push((depth, 0usize));
+                }
+                "else" | "do" | "try" | "finally" | "catch" => {
+                    statement_start = true;
+                    next_brace = JsBrace::Statement;
+                }
+                "async" | "export" => statement_start = can_start_statement,
+                _ => {}
+            }
+            if word == "default" {
+                statement_start = at_statement_start;
+            }
             continue;
         }
         if ch.is_ascii_digit() {
@@ -504,17 +699,65 @@ fn scan_js(chars: &[char], line: usize, column: usize) -> Vec<Violation> {
             regex_allowed = false;
             continue;
         }
-        if ch.is_whitespace() {
-            cursor.bump();
-            continue;
-        }
         if cursor.starts_with("++") || cursor.starts_with("--") {
             cursor.bump_n(2);
             regex_allowed = false;
             continue;
         }
+        if cursor.starts_with("=>") {
+            cursor.bump_n(2);
+            regex_allowed = true;
+            next_brace = JsBrace::ExpressionBody;
+            continue;
+        }
+        if cursor.starts_with("?.") || (ch == '.' && !cursor.starts_with("...")) {
+            cursor.bump_n(if ch == '.' { 1 } else { 2 });
+            regex_allowed = false;
+            member_name = true;
+            continue;
+        }
+        if cursor.starts_with("??") || cursor.starts_with("...") {
+            cursor.bump_n(if ch == '?' { 2 } else { 3 });
+            regex_allowed = true;
+            continue;
+        }
         cursor.bump();
-        regex_allowed = !matches!(ch, ')' | ']');
+        if ch != '*' {
+            pending_function = None;
+        }
+        match ch {
+            '[' => brackets += 1,
+            ']' => brackets = brackets.saturating_sub(1),
+            '?' => {
+                if let Some((_, ternaries)) = cases.last_mut().filter(|(level, _)| *level == depth)
+                {
+                    *ternaries += 1;
+                }
+            }
+            ':' => {
+                if classes.last().is_some_and(|&(level, _)| level == depth) {
+                    classes.pop();
+                }
+                let case = cases.last_mut().filter(|(level, _)| *level == depth);
+                statement_start = match case {
+                    Some((_, 0)) => {
+                        cases.pop();
+                        true
+                    }
+                    Some((_, ternaries)) => {
+                        *ternaries -= 1;
+                        false
+                    }
+                    None => after_label,
+                };
+            }
+            ';' => statement_start = true,
+            _ => {}
+        }
+        regex_allowed = ch != ']';
+        if statement_start {
+            next_brace = JsBrace::Statement;
+        }
     }
 
     violations
@@ -637,9 +880,24 @@ fn scan_html(chars: &[char], line: usize, column: usize) -> Vec<Violation> {
     violations
 }
 
+#[derive(Clone, Copy)]
 enum PsStringMode {
-    Double,
+    Double { in_word: bool },
     HereDouble,
+}
+
+fn ps_quote(ch: char) -> Option<char> {
+    match ch {
+        '\'' | '\u{2018}'..='\u{201b}' => Some('\''),
+        '"' | '\u{201c}'..='\u{201e}' => Some('"'),
+        _ => None,
+    }
+}
+
+fn ps_here_string_ends(cursor: &Cursor<'_>, quote: char) -> bool {
+    cursor.column == 1
+        && cursor.peek().and_then(ps_quote) == Some(quote)
+        && cursor.peek_at(1) == Some('@')
 }
 
 fn skip_ps_double_string(
@@ -649,24 +907,25 @@ fn skip_ps_double_string(
 ) -> bool {
     while let Some(ch) = cursor.peek() {
         match mode {
-            PsStringMode::Double => {
-                if ch == '`' || (ch == '"' && cursor.peek_at(1) == Some('"')) {
+            PsStringMode::Double { in_word } => {
+                let is_quote = ps_quote(ch) == Some('"');
+                if ch == '`' || (is_quote && cursor.peek_at(1).and_then(ps_quote) == Some('"')) {
                     cursor.bump_n(2);
-                } else if ch == '"' {
+                } else if is_quote {
                     cursor.bump();
-                    return false;
+                    return !in_word;
                 } else if ch == '$' && cursor.peek_at(1) == Some('(') {
                     cursor.bump_n(2);
-                    subexpr_stack.push((PsStringMode::Double, 0));
+                    subexpr_stack.push((mode, 0));
                     return true;
                 } else {
                     cursor.bump();
                 }
             }
             PsStringMode::HereDouble => {
-                if cursor.column == 1 && cursor.starts_with("\"@") {
+                if ps_here_string_ends(cursor, '"') {
                     cursor.bump_n(2);
-                    return false;
+                    return true;
                 }
                 if ch == '`' {
                     cursor.bump_n(2);
@@ -683,49 +942,96 @@ fn skip_ps_double_string(
     false
 }
 
+fn ps_here_string_quote(cursor: &Cursor<'_>) -> Option<char> {
+    if cursor.peek() != Some('@') {
+        return None;
+    }
+    let quote = cursor.peek_at(1).and_then(ps_quote)?;
+    let mut offset = 2;
+    while cursor
+        .peek_at(offset)
+        .is_some_and(|c| c != '\n' && c != '\r' && c.is_whitespace())
+    {
+        offset += 1;
+    }
+    match cursor.peek_at(offset) {
+        Some('\n') => Some(quote),
+        Some('\r') if cursor.peek_at(offset + 1) == Some('\n') => Some(quote),
+        _ => None,
+    }
+}
+
 fn scan_powershell(chars: &[char], line: usize, column: usize) -> Vec<Violation> {
+    let normalized: Vec<_> = chars
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(index, ch)| match (ch, chars.get(index + 1)) {
+            ('\r', Some('\n')) => '\r',
+            ('\r', _) => '\n',
+            _ => ch,
+        })
+        .collect();
+    let chars = &normalized;
     let mut cursor = Cursor::new(chars, line, column);
     let mut violations = Vec::new();
     let mut token_start = true;
+    let mut variable_word = false;
+    let mut index_depth = 0usize;
     let mut subexpr_stack: Vec<(PsStringMode, usize)> = Vec::new();
 
     while let Some(ch) = cursor.peek() {
-        if cursor.starts_with("@'\n") || cursor.starts_with("@'\r\n") {
-            cursor.skip_line();
-            while cursor.peek().is_some() {
-                if cursor.column == 1 && cursor.starts_with("'@") {
-                    cursor.bump_n(2);
-                    break;
+        if token_start {
+            variable_word = ch == '$';
+        }
+        let here_quote = token_start.then(|| ps_here_string_quote(&cursor)).flatten();
+        match here_quote {
+            Some('\'') => {
+                cursor.skip_line();
+                while cursor.peek().is_some() {
+                    if ps_here_string_ends(&cursor, '\'') {
+                        cursor.bump_n(2);
+                        break;
+                    }
+                    cursor.bump();
                 }
-                cursor.bump();
+                continue;
             }
-            token_start = false;
+            Some(_) => {
+                cursor.skip_line();
+                token_start = skip_ps_double_string(
+                    &mut cursor,
+                    PsStringMode::HereDouble,
+                    &mut subexpr_stack,
+                );
+                continue;
+            }
+            None => {}
+        }
+        if ch == '`' {
+            token_start &= cursor.peek_at(1).is_some_and(char::is_whitespace);
+            cursor.bump_n(2);
             continue;
         }
-        if cursor.starts_with("@\"\n") || cursor.starts_with("@\"\r\n") {
-            cursor.skip_line();
-            token_start =
-                skip_ps_double_string(&mut cursor, PsStringMode::HereDouble, &mut subexpr_stack);
-            continue;
-        }
-        if ch == '\'' {
+        if ps_quote(ch) == Some('\'') {
             cursor.bump();
             while let Some(next) = cursor.bump() {
-                if next == '\'' {
-                    if cursor.peek() == Some('\'') {
+                if ps_quote(next) == Some('\'') {
+                    if cursor.peek().and_then(ps_quote) == Some('\'') {
                         cursor.bump();
                     } else {
                         break;
                     }
                 }
             }
-            token_start = false;
             continue;
         }
-        if ch == '"' {
+        if ps_quote(ch) == Some('"') {
             cursor.bump();
-            token_start =
-                skip_ps_double_string(&mut cursor, PsStringMode::Double, &mut subexpr_stack);
+            let mode = PsStringMode::Double {
+                in_word: !token_start,
+            };
+            token_start = skip_ps_double_string(&mut cursor, mode, &mut subexpr_stack);
             continue;
         }
         if cursor.starts_with("<#") {
@@ -776,8 +1082,21 @@ fn scan_powershell(chars: &[char], line: usize, column: usize) -> Vec<Violation>
             token_start = true;
             continue;
         }
+        let index_delimiter = match ch {
+            '[' if variable_word || index_depth > 0 => {
+                index_depth += 1;
+                true
+            }
+            ']' if index_depth > 0 => {
+                index_depth -= 1;
+                true
+            }
+            _ => false,
+        };
         cursor.bump();
-        token_start = ch.is_whitespace() || matches!(ch, ';' | '{' | '}' | '|' | '&' | ',');
+        token_start = index_delimiter
+            || ch.is_whitespace()
+            || matches!(ch, ';' | '{' | '}' | '|' | '&' | ',');
     }
 
     violations
@@ -999,8 +1318,10 @@ fn repository_has_no_comments() {
             continue;
         };
         scanned += 1;
-        let content = fs::read_to_string(&path)
+        let bytes = fs::read(&path)
             .unwrap_or_else(|error| panic!("Could not read {}: {error}", path.display()));
+        let content = decode_source(&bytes)
+            .unwrap_or_else(|error| panic!("Could not decode {}: {error}", path.display()));
         let relative = path.strip_prefix(&root).unwrap_or(&path);
         for violation in scan_source(&content, language) {
             findings.push(format!(
@@ -1238,4 +1559,315 @@ fn css_html_powershell_toml_and_scripts_are_checked() {
             kind: "line comment",
         }]
     );
+}
+
+fn line_comment(line: usize, column: usize) -> Violation {
+    Violation {
+        line,
+        column,
+        kind: "line comment",
+    }
+}
+
+fn utf16_bytes(bom: [u8; 2], text: &str, split: fn(u16) -> [u8; 2]) -> Vec<u8> {
+    let mut bytes = bom.to_vec();
+    bytes.extend(text.encode_utf16().flat_map(split));
+    bytes
+}
+
+#[test]
+fn sources_decode_byte_order_marks_and_utf16() {
+    assert_eq!(decode_source(b"plain").as_deref(), Ok("plain"));
+    assert_eq!(
+        decode_source(b"\xEF\xBB\xBF# bom\n").as_deref(),
+        Ok("# bom\n")
+    );
+    assert!(decode_source(&[0xC3, 0x28]).is_err());
+
+    let script = "Write-Output 'h\u{e9}llo \u{1f600}'\r\n";
+    let utf16le = utf16_bytes([0xFF, 0xFE], script, u16::to_le_bytes);
+    let utf16be = utf16_bytes([0xFE, 0xFF], script, u16::to_be_bytes);
+    assert_eq!(decode_source(&utf16le).as_deref(), Ok(script));
+    assert_eq!(decode_source(&utf16be).as_deref(), Ok(script));
+    assert!(decode_source(&[0xFF, 0xFE, 0x41]).is_err());
+    assert!(decode_source(&[0xFF, 0xFE, 0x00, 0xD8]).is_err());
+    assert_eq!(
+        scan_source(&decode_source(&utf16le).unwrap(), Language::PowerShell),
+        vec![]
+    );
+
+    let dirty_utf16le = utf16_bytes(
+        [0xFF, 0xFE],
+        "# hidden\r\nWrite-Output 1\r\n",
+        u16::to_le_bytes,
+    );
+    assert_eq!(
+        scan_source(
+            &decode_source(&dirty_utf16le).unwrap(),
+            Language::PowerShell
+        ),
+        vec![line_comment(1, 1)]
+    );
+    assert_eq!(
+        scan_source(
+            &decode_source(b"\xEF\xBB\xBF# hidden\necho 1\n").unwrap(),
+            Language::Shell
+        ),
+        vec![line_comment(1, 1)]
+    );
+}
+
+#[test]
+fn scan_source_ignores_a_leading_byte_order_mark() {
+    assert_eq!(
+        scan_source("\u{feff}# bom\nWrite-Output 1\n", Language::PowerShell),
+        vec![line_comment(1, 1)]
+    );
+    assert_eq!(
+        scan_source("\u{feff}# bom\necho 1\n", Language::Shell),
+        vec![line_comment(1, 1)]
+    );
+    assert_eq!(
+        scan_source("\u{feff}x = 1 # bom\n", Language::Python),
+        vec![line_comment(1, 7)]
+    );
+    assert_eq!(
+        scan_source("\u{feff}Write-Output 1\n", Language::PowerShell),
+        vec![]
+    );
+    assert_eq!(scan_source("\u{feff}echo 1\n", Language::Shell), vec![]);
+}
+
+#[test]
+fn powershell_here_strings_allow_trailing_header_whitespace() {
+    let clean = concat!(
+        "$message = @'  \n",
+        "It's text\n",
+        "# literal\n",
+        "'@\n",
+        "$expanded = @\"\t\r\n",
+        "It's $(1 + 1)\r\n",
+        "# literal\r\n",
+        "\"@\r\n",
+        "$mixed = @' \t\r\n",
+        "<# literal #>\r\n",
+        "'@\r\n",
+    );
+    assert_eq!(scan_source(clean, Language::PowerShell), vec![]);
+
+    let dirty = concat!("$message = @'  \n", "It's text\n", "'@\n", "# after\n");
+    assert_eq!(
+        scan_source(dirty, Language::PowerShell),
+        vec![line_comment(4, 1)]
+    );
+}
+
+#[test]
+fn powershell_backtick_escapes_follow_the_parser() {
+    let clean = concat!(
+        "Write-Output ok` #literal\n",
+        "Write-Output `'#literal\n",
+        "Write-Output `\"#literal\n",
+        "Write-Output a`#b\n",
+        "Write-Output `#b\n",
+        "$x = 1` #literal\n",
+        "Write-Output $x` #literal\n",
+    );
+    assert_eq!(scan_source(clean, Language::PowerShell), vec![]);
+
+    let dirty = concat!(
+        "Write-Output ` #a\n",
+        "$x = 1 ` #b\n",
+        "Write-Output ok `\n",
+        "# c\n",
+        "Write-Output ok `\r\n",
+        "# d\r\n",
+        "Write-Output \"a\"` #e\n",
+        "Write-Output (1)` #f\n",
+    );
+    assert_eq!(
+        scan_source(dirty, Language::PowerShell),
+        vec![
+            line_comment(1, 16),
+            line_comment(2, 10),
+            line_comment(4, 1),
+            line_comment(6, 1),
+            line_comment(7, 19),
+            line_comment(8, 19),
+        ]
+    );
+}
+
+#[test]
+fn js_regex_follows_control_parens_and_division_follows_expression_braces() {
+    let clean = r##"
+        if (true) /[/*]/.test("*");
+        while (false) /[/*]/.exec("*");
+        for (;;) /[/*]/g.lastIndex;
+        for await (const x of y) /[/*]/.test(x);
+        with (o) /[/*]/;
+        if (a) {} /[/*]/.test(s);
+        function f() {}
+        /[/*]/.test(s);
+        const o = { a() { return /[/*]/; } };
+        const t = `${ {a: 1}.a / 2 }`;
+        const g = (x) => { { } /[/*]/.test(x); };
+        const ratio = total / count / 2;
+    "##;
+    assert_eq!(scan_source(clean, Language::JavaScript), vec![]);
+
+    let dirty = concat!(
+        "const ratio = { valueOf() { return 12; } } / /* explain ratio */ 2;\n",
+        "const half = compute(a) / /* c */ 2;\n",
+        "const t = `${ {a: 4}.a / /* d */ 2 }`;\n",
+    );
+    assert_eq!(
+        scan_source(dirty, Language::JavaScript),
+        vec![
+            Violation {
+                line: 1,
+                column: 46,
+                kind: "block comment",
+            },
+            Violation {
+                line: 2,
+                column: 27,
+                kind: "block comment",
+            },
+            Violation {
+                line: 3,
+                column: 26,
+                kind: "block comment",
+            },
+        ]
+    );
+}
+
+#[test]
+fn rust_doc_attributes_include_raw_identifiers_and_cfg_attr() {
+    let dirty = concat!(
+        "#[r#doc = \"raw\"]\n",
+        "#![r#doc = \"raw inner\"]\n",
+        "#[cfg_attr(all(), doc = \"conditional\")]\n",
+        "#![cfg_attr(test, r#doc = \"inner conditional\")]\n",
+        "#[cfg_attr(all(), cfg_attr(test, doc = \"nested\"))]\n",
+        "#[cfg_attr(feature = \"a,b\", allow(dead_code), doc = \"later\")]\n",
+        "fn f() {} # [ doc = \"spaced\" ]\n",
+        "#[cfg_attr(feature = r#\"x, y\"#, r#cfg_attr(all(), r#doc = \"raw\"))]\n",
+    );
+    let expected: Vec<Violation> = [1, 1, 1, 1, 1, 1, 11, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(index, column)| Violation {
+            line: index + 1,
+            column,
+            kind: "doc attribute",
+        })
+        .collect();
+    assert_eq!(scan_source(dirty, Language::Rust), expected);
+
+    let clean = concat!(
+        "#[doctor]\n",
+        "#[r#doctor = \"x\"]\n",
+        "#[cfg_attr(doc, allow(dead_code))]\n",
+        "#[cfg_attr(any(doc, test), allow(unused))]\n",
+        "#[cfg_attr(feature = \"doc\", allow(dead_code))]\n",
+        "#[cfg_attr(feature = \", doc = x\", allow(unused))]\n",
+        "#[cfg_attr(feature = r#\"a, doc\"#, allow(unused))]\n",
+        "#[cfg_attr(all(), doctor)]\n",
+        "#[cfg_attr(all(), allow(doc))]\n",
+        "#[cfg_attrs(all(), doc = \"x\")]\n",
+        "fn g() { let _ = \"#[doc = \\\"x\\\"]\"; }\n",
+    );
+    assert_eq!(scan_source(clean, Language::Rust), vec![]);
+}
+
+#[test]
+fn rust_cfg_attr_respects_literals_and_qualified_paths() {
+    let clean = concat!(
+        r##"#[cfg_attr(any(), ignored(br#"a" ), doc = foo, ( b"#))]"##,
+        "\n",
+        r##"#[cfg_attr(any(), ignored(cr#"a" ), doc = foo, ( b"#))]"##,
+        "\n",
+        "#[cfg_attr(any(), doc :: something)]\n",
+    );
+    assert_eq!(scan_source(clean, Language::Rust), vec![]);
+    assert_eq!(
+        scan_source(
+            "#[cfg_attr(any(), ignored(')'), doc = \"text\")]",
+            Language::Rust
+        ),
+        vec![Violation {
+            line: 1,
+            column: 1,
+            kind: "doc attribute",
+        }]
+    );
+}
+
+#[test]
+fn js_regex_follows_labeled_blocks_and_division_follows_expression_bodies() {
+    let clean = concat!(
+        "label: {} /[/*]/.test('*');\n",
+        "switch (x) { case x ? 1 : 2: {} /[/*]/.test('*'); }\n",
+        "switch (x) { case 1: f()\ncase 2: {} /[/*]/.test('*'); }\n",
+        "const f = function() { {} /[/*]/.test('*'); };\n",
+        "const g = () => { {} /[/*]/.test('*'); };\n",
+        "const obj = { x: {} / 2 };\n",
+        "const n = 1\nfunction declare() {} /[/*]/.test('*');\n",
+        "const k = 1\nclass Declared {} /[/*]/.test('*');\n",
+        "function typed<T>(): string { return 'x'; } /[/*]/.test('*');\n",
+    );
+    assert_eq!(scan_source(clean, Language::JavaScript), vec![]);
+
+    for expression in [
+        "obj.if()",
+        "obj?.for(1)",
+        "function named(x) {}",
+        "class extends mixin({}) {}",
+    ] {
+        let source = format!("const n = {expression} / /* note */ 2;");
+        assert_eq!(
+            scan_source(&source, Language::JavaScript),
+            vec![Violation {
+                line: 1,
+                column: source.find("/*").unwrap() + 1,
+                kind: "block comment",
+            }],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn powershell_escaped_whitespace_respects_word_boundaries() {
+    let clean = concat!(
+        "Write-Output a'bc'` #literal\n",
+        "Write-Output a\"$(1)\"` #literal\n",
+        "Write-Output ok`\n#literal\n",
+        "Write-Output [int]#literal a[#literal] a]` #literal\n",
+    );
+    assert_eq!(scan_source(clean, Language::PowerShell), vec![]);
+    assert_eq!(
+        scan_source(
+            concat!("Write-Output ok`\r\n#comment\n", "$a[1]` #comment\n"),
+            Language::PowerShell
+        ),
+        vec![line_comment(2, 1), line_comment(3, 8)]
+    );
+}
+
+#[test]
+fn powershell_here_strings_allow_bare_cr_and_smart_quotes() {
+    for here_string in [
+        "$a = @'\rIt's text\r# literal\r'@\r# comment",
+        "$a = @\u{2019}\nIt's text\n# literal\n\u{2019}@\n# comment",
+        "$a = @\u{201c}\nIt's $(1 + 1)\n# literal\n\u{201d}@\n# comment",
+    ] {
+        assert_eq!(
+            scan_source(here_string, Language::PowerShell),
+            vec![line_comment(5, 1)],
+            "{here_string:?}"
+        );
+    }
 }
