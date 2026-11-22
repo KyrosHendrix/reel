@@ -1,11 +1,14 @@
 use super::queue::{lock_for_update, read_json_or_default, write_json};
 use reel_model::IntroRange;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const RATE: usize = 8000;
 const WINDOW: usize = 1024;
@@ -19,6 +22,10 @@ const SIMILAR_BITS: u32 = 10;
 const SMOOTHING: usize = 15;
 const MIN_DENSITY: usize = 12;
 const MAX_GAP: usize = 31;
+const VERSION: u32 = 2;
+const CREDITS_END_SLACK: f64 = 45.0;
+const DECODE_TIMEOUT: Duration = Duration::from_secs(90);
+const RECENT_PRINTS: usize = 8;
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "webm", "mov", "ts", "wmv", "mpg", "mpeg", "flv",
@@ -27,37 +34,43 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Markers {
+    pub version: u32,
     pub size: u64,
     pub modified: u64,
+    pub partners: Vec<Stamp>,
     pub intro: Option<IntroRange>,
     pub credits: Option<f64>,
     pub intro_dismissed: bool,
 }
 
-impl Markers {
-    fn fresh(path: &Path) -> Option<Self> {
-        let (size, modified) = stamp(path)?;
-        Some(Self {
-            size,
-            modified,
-            ..Self::default()
-        })
-    }
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stamp {
+    pub path: String,
+    pub size: u64,
+    pub modified: u64,
+}
 
-    fn matches(&self, path: &Path) -> bool {
-        stamp(path) == Some((self.size, self.modified))
+impl Markers {
+    fn current(&self, own: &Stamp, partners: &[Stamp]) -> bool {
+        self.version == VERSION
+            && (self.size, self.modified) == (own.size, own.modified)
+            && self.partners == partners
     }
 }
 
-fn stamp(path: &Path) -> Option<(u64, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
     let modified = meta
         .modified()
         .ok()?
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_secs();
-    Some((meta.len(), modified))
+    Some(Stamp {
+        path: path.to_string_lossy().into_owned(),
+        size: meta.len(),
+        modified,
+    })
 }
 
 pub fn edit_store(
@@ -77,48 +90,88 @@ pub fn spawn_analyzer(
 ) -> mpsc::Sender<String> {
     let (sender, receiver) = mpsc::channel::<String>();
     std::thread::spawn(move || {
-        while let Ok(mut media) = receiver.recv() {
-            while let Ok(newer) = receiver.try_recv() {
-                media = newer;
+        let mut prints = Prints::default();
+        let mut queued: Option<String> = None;
+        while let Some(media) = queued.take().or_else(|| receiver.recv().ok()) {
+            let newer = RefCell::new(None);
+            let superseded = || {
+                while let Ok(next) = receiver.try_recv() {
+                    *newer.borrow_mut() = Some(next);
+                }
+                newer.borrow().as_ref().is_some_and(|next| *next != media)
+            };
+            if let Some(markers) = markers_for(&mpv, &store, &media, &mut prints, &superseded) {
+                deliver(media.clone(), markers);
             }
-            if let Some(markers) = markers_for(&mpv, &store, &media) {
-                deliver(media, markers);
-            }
+            queued = newer.into_inner().filter(|next| *next != media);
         }
     });
     sender
 }
 
-fn markers_for(mpv: &Path, store: &Path, media: &str) -> Option<Markers> {
-    let path = Path::new(media);
-    if media.contains("://") || !path.is_file() {
+fn markers_for(
+    mpv: &Path,
+    store: &Path,
+    media: &str,
+    prints: &mut Prints,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Markers> {
+    if media.contains("://") {
         return None;
     }
+    let path = Path::new(media);
+    let own = stamp(path)?;
+    let partners: Vec<Stamp> = partners(path)
+        .iter()
+        .filter_map(|partner| stamp(partner))
+        .collect();
     let cached: BTreeMap<String, Markers> = read_json_or_default(store).unwrap_or_default();
-    if let Some(markers) = cached.get(media).filter(|markers| markers.matches(path)) {
+    let previous = cached.get(media);
+    if let Some(markers) = previous.filter(|markers| markers.current(&own, &partners)) {
         return Some(markers.clone());
     }
-    let markers = analyze(mpv, path)?;
-    let _ = edit_store(store, |entries| {
-        entries.insert(media.to_string(), markers.clone());
-    });
+    let (mut markers, complete) = analyze(mpv, path, &partners, prints, cancelled)?;
+    if cancelled() {
+        return None;
+    }
+    markers.version = VERSION;
+    markers.size = own.size;
+    markers.modified = own.modified;
+    markers.partners = partners;
+    let same_file = |entry: &Markers| {
+        entry.intro_dismissed && (entry.size, entry.modified) == (own.size, own.modified)
+    };
+    markers.intro_dismissed = previous.is_some_and(same_file);
+    if complete {
+        let _ = edit_store(store, |entries| {
+            markers.intro_dismissed |= entries.get(media).is_some_and(same_file);
+            entries.insert(media.to_string(), markers.clone());
+        });
+    }
     Some(markers)
 }
 
-fn analyze(mpv: &Path, path: &Path) -> Option<Markers> {
-    let mut markers = Markers::fresh(path)?;
-    let partners = partners(path);
+fn analyze(
+    mpv: &Path,
+    path: &Path,
+    partners: &[Stamp],
+    prints: &mut Prints,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(Markers, bool)> {
+    let mut markers = Markers::default();
+    let mut complete = true;
     if partners.is_empty() {
-        return Some(markers);
+        return Some((markers, complete));
     }
-    let head = decode(mpv, path, false).ok()?;
-    let tail = decode(mpv, path, true).ok()?;
-    let head_print = fingerprint(&head.samples);
-    let tail_print = fingerprint(&tail.samples);
+    let head = prints.get(mpv, path, false, cancelled).ok()?;
+    let tail = prints.get(mpv, path, true, cancelled).ok()?;
     for (tried, partner) in partners.iter().enumerate() {
+        let partner = Path::new(&partner.path);
         if tried < 2 {
-            if let Ok(other) = decode(mpv, partner, false) {
-                if let Some(range) = shared_intro(&head, &head_print, &other) {
+            let other = prints.get(mpv, partner, false, cancelled);
+            complete &= other.is_ok();
+            if let Ok(other) = other {
+                if let Some(range) = shared_intro(&head, &other) {
                     let longer = markers
                         .intro
                         .is_none_or(|known| range.end - range.start > known.end - known.start);
@@ -129,24 +182,74 @@ fn analyze(mpv: &Path, path: &Path) -> Option<Markers> {
             }
         }
         if markers.credits.is_none() {
-            if let Ok(other) = decode(mpv, partner, true) {
-                markers.credits = shared_credits(&tail, &tail_print, &other);
+            let other = prints.get(mpv, partner, true, cancelled);
+            complete &= other.is_ok();
+            if let Ok(other) = other {
+                markers.credits = shared_credits(&tail, &other);
             }
+        }
+        if cancelled() {
+            return None;
         }
         if tried >= 1 && markers.credits.is_some() {
             break;
         }
     }
-    Some(markers)
+    Some((markers, complete))
 }
 
-struct Clip {
-    samples: Vec<f32>,
+struct Print {
+    frames: Vec<Option<u32>>,
     offset: f64,
     duration: f64,
 }
 
-fn decode(mpv: &Path, media: &Path, tail: bool) -> Result<Clip, String> {
+#[derive(Default)]
+struct Prints {
+    recent: VecDeque<(Stamp, bool, Rc<Print>)>,
+}
+
+impl Prints {
+    fn get(
+        &mut self,
+        mpv: &Path,
+        media: &Path,
+        tail: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Rc<Print>, String> {
+        let key = stamp(media).ok_or("The file is unavailable")?;
+        if let Some((_, _, print)) = self
+            .recent
+            .iter()
+            .find(|(known, is_tail, _)| *known == key && *is_tail == tail)
+        {
+            return Ok(print.clone());
+        }
+        let print = Rc::new(decode(mpv, media, tail, cancelled)?);
+        if self.recent.len() >= RECENT_PRINTS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((key, tail, print.clone()));
+        Ok(print)
+    }
+}
+
+fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+fn decode(
+    mpv: &Path,
+    media: &Path,
+    tail: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Print, String> {
     let mut command = Command::new(mpv);
     command.args([
         "--no-config",
@@ -155,6 +258,7 @@ fn decode(mpv: &Path, media: &Path, tail: bool) -> Result<Clip, String> {
         "--sid=no",
         "--audio-channels=mono",
         "--audio-samplerate=8000",
+        "--hr-seek=yes",
         "--of=s16le",
         "--oac=pcm_s16le",
         "--term-playing-msg=REEL_DURATION=${=duration}",
@@ -176,11 +280,27 @@ fn decode(mpv: &Path, media: &Path, tail: bool) -> Result<Clip, String> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000 | 0x0000_4000);
     }
-    let output = command.output().map_err(|error| error.to_string())?;
-    if !output.status.success() {
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let output = read_all(child.stdout.take());
+    let errors = read_all(child.stderr.take());
+    let deadline = Instant::now() + DECODE_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
+        }
+        if cancelled() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Stopped decoding {}", media.display()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let output = output.join().unwrap_or_default();
+    let errors = errors.join().unwrap_or_default();
+    if !status.success() {
         return Err(format!("mpv could not decode {}", media.display()));
     }
-    let duration = String::from_utf8_lossy(&output.stderr)
+    let duration = String::from_utf8_lossy(&errors)
         .lines()
         .find_map(|line| {
             line.trim()
@@ -191,51 +311,55 @@ fn decode(mpv: &Path, media: &Path, tail: bool) -> Result<Clip, String> {
         .filter(|duration| duration.is_finite() && *duration > 0.0)
         .ok_or("mpv did not report a duration")?;
     let samples: Vec<f32> = output
-        .stdout
         .as_chunks::<2>()
         .0
         .iter()
         .map(|pair| i16::from_le_bytes(*pair) as f32 / 32768.0)
         .collect();
-    let length = samples.len() as f64 / RATE as f64;
+    drop(output);
     let offset = if tail {
-        (duration - length).max(0.0)
+        (duration - TAIL_SECONDS).max(0.0)
     } else {
         0.0
     };
-    Ok(Clip {
-        samples,
+    Ok(Print {
+        frames: fingerprint(&samples),
         offset,
         duration,
     })
 }
 
-fn shared_intro(own: &Clip, own_print: &[Option<u32>], other: &Clip) -> Option<IntroRange> {
-    let other_print = fingerprint(&other.samples);
-    let shared = longest_shared(own_print, &other_print)?;
-    let length = shared.len as f64 * FRAME;
-    if !(15.0..=180.0).contains(&length) {
-        return None;
-    }
+fn shared_intro(own: &Print, other: &Print) -> Option<IntroRange> {
+    let shared = longest_shared(&own.frames, &other.frames, |shared| {
+        (15.0..=180.0).contains(&(shared.len as f64 * FRAME))
+    })?;
     let start = own.offset + shared.a as f64 * FRAME;
     let range = IntroRange {
         start,
-        end: start + length,
+        end: start + shared.len as f64 * FRAME,
     };
     range.valid_for(own.duration).then_some(range)
 }
 
-fn shared_credits(own: &Clip, own_print: &[Option<u32>], other: &Clip) -> Option<f64> {
-    let other_print = fingerprint(&other.samples);
-    let shared = longest_shared(own_print, &other_print)?;
-    if (shared.len as f64 * FRAME) < 10.0 {
-        return None;
-    }
-    let own_start = own.offset + shared.a as f64 * FRAME;
-    let other_start = other.offset + shared.b as f64 * FRAME;
-    let plausible = |start: f64, duration: f64| start >= duration * 0.5 && start < duration - 2.0;
-    (plausible(own_start, own.duration) && plausible(other_start, other.duration))
-        .then_some(own_start)
+fn span(print: &Print, start: usize, len: usize) -> (f64, f64) {
+    let start = print.offset + start as f64 * FRAME;
+    (start, start + len as f64 * FRAME)
+}
+
+fn ends_episode(print: &Print, start: usize, len: usize) -> bool {
+    let (start, end) = span(print, start, len);
+    start >= print.duration * 0.5
+        && start < print.duration - 2.0
+        && end >= print.duration - CREDITS_END_SLACK
+}
+
+fn shared_credits(own: &Print, other: &Print) -> Option<f64> {
+    let shared = longest_shared(&own.frames, &other.frames, |shared| {
+        shared.len as f64 * FRAME >= 10.0
+            && ends_episode(own, shared.a, shared.len)
+            && ends_episode(other, shared.b, shared.len)
+    })?;
+    Some(span(own, shared.a, shared.len).0)
 }
 
 fn fft(re: &mut [f32], im: &mut [f32]) {
@@ -331,7 +455,11 @@ struct Shared {
     len: usize,
 }
 
-fn longest_shared(a: &[Option<u32>], b: &[Option<u32>]) -> Option<Shared> {
+fn longest_shared(
+    a: &[Option<u32>],
+    b: &[Option<u32>],
+    accept: impl Fn(&Shared) -> bool,
+) -> Option<Shared> {
     const STEP: usize = 4;
     let mut scores: Vec<(isize, u32)> = (-(b.len() as isize) + 1..a.len() as isize)
         .map(|shift| {
@@ -356,11 +484,16 @@ fn longest_shared(a: &[Option<u32>], b: &[Option<u32>]) -> Option<Shared> {
         .collect();
     shifts
         .into_iter()
-        .filter_map(|shift| best_run(a, b, shift))
+        .filter_map(|shift| best_run(a, b, shift, &accept))
         .max_by(|x, y| x.len.cmp(&y.len).then(y.a.cmp(&x.a)))
 }
 
-fn best_run(a: &[Option<u32>], b: &[Option<u32>], shift: isize) -> Option<Shared> {
+fn best_run(
+    a: &[Option<u32>],
+    b: &[Option<u32>],
+    shift: isize,
+    accept: &impl Fn(&Shared) -> bool,
+) -> Option<Shared> {
     let first = shift.max(0) as usize;
     let last = (b.len() as isize + shift).min(a.len() as isize);
     if last <= first as isize {
@@ -382,28 +515,24 @@ fn best_run(a: &[Option<u32>], b: &[Option<u32>], shift: isize) -> Option<Shared
         let high = (k + SMOOTHING + 1).min(similar.len());
         prefix[high] - prefix[low] >= MIN_DENSITY
     };
-    let mut best: Option<(usize, usize)> = None;
-    let mut current: Option<(usize, usize)> = None;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
     for (k, &hit) in similar.iter().enumerate() {
         if !(hit && dense(k)) {
             continue;
         }
-        current = match current {
-            Some((start, end)) if k - end <= MAX_GAP => Some((start, k)),
-            _ => Some((k, k)),
-        };
-        if let Some((start, end)) = current {
-            if best.is_none_or(|(s, e)| end - start > e - s) {
-                best = Some((start, end));
-            }
+        match runs.last_mut() {
+            Some((_, end)) if k - *end <= MAX_GAP => *end = k,
+            _ => runs.push((k, k)),
         }
     }
-    let (start, end) = best?;
-    Some(Shared {
-        a: first + start,
-        b: (first as isize + start as isize - shift) as usize,
-        len: end - start + 1,
-    })
+    runs.into_iter()
+        .map(|(start, end)| Shared {
+            a: first + start,
+            b: (first as isize + start as isize - shift) as usize,
+            len: end - start + 1,
+        })
+        .filter(|shared| accept(shared))
+        .max_by(|x, y| x.len.cmp(&y.len).then(y.a.cmp(&x.a)))
 }
 
 #[derive(Debug, PartialEq)]
@@ -429,6 +558,20 @@ fn digits(bytes: &[u8], at: usize, max: usize) -> Option<(u32, usize)> {
 }
 
 fn episode(stem: &str) -> Option<Episode> {
+    let mut rest = stem.trim_start();
+    while let Some(inner) = rest.strip_prefix('[') {
+        let Some(close) = inner.find(']') else {
+            break;
+        };
+        rest = inner[close + 1..].trim_start();
+    }
+    match parse_episode(rest) {
+        Some(found) if found.series.is_empty() && rest.len() != stem.len() => parse_episode(stem),
+        found => found,
+    }
+}
+
+fn parse_episode(stem: &str) -> Option<Episode> {
     let lower = stem.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let boundary = |at: usize| at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
@@ -469,6 +612,31 @@ fn episode(stem: &str) -> Option<Episode> {
             }
         }
     }
+    let mut search = 0;
+    while let Some(found) = lower[search..].find(" - ") {
+        let at = search + found;
+        search = at + 3;
+        let Some((number, digits_end)) = digits(bytes, at + 3, 4) else {
+            continue;
+        };
+        let year = digits_end - (at + 3) == 4 && (1900..=2099).contains(&number);
+        let end = if bytes.get(digits_end) == Some(&b'v') {
+            digits(bytes, digits_end + 1, 2).map_or(digits_end, |(_, after)| after)
+        } else {
+            digits_end
+        };
+        if year || bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let name = series(at);
+        if name.chars().any(char::is_alphabetic) {
+            return Some(Episode {
+                series: name,
+                season: 0,
+                number,
+            });
+        }
+    }
     for marker in ["episode", "ep"] {
         let mut search = 0;
         while let Some(found) = lower[search..].find(marker) {
@@ -503,10 +671,20 @@ fn is_video(path: &Path) -> bool {
 
 fn episodes(path: &Path) -> Option<(Episode, Vec<(Episode, PathBuf)>)> {
     let own = episode(path.file_stem()?.to_str()?)?;
-    let mut list: Vec<(Episode, PathBuf)> = std::fs::read_dir(path.parent()?)
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut list: Vec<(Episode, PathBuf)> = std::fs::read_dir(folder)
         .ok()?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|candidate| candidate.is_file() && is_video(candidate))
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_file() || (kind.is_symlink() && entry.path().is_file()))
+        })
+        .map(|entry| entry.path())
+        .filter(|candidate| is_video(candidate))
         .filter_map(|candidate| {
             let found = episode(candidate.file_stem()?.to_str()?)?;
             (found.series == own.series).then_some((found, candidate))
@@ -520,20 +698,57 @@ pub fn later_episodes(path: &Path) -> Vec<PathBuf> {
     let Some((own, list)) = episodes(path) else {
         return Vec::new();
     };
-    list.into_iter()
-        .filter(|(found, _)| (found.season, found.number) > (own.season, own.number))
-        .map(|(_, path)| path)
-        .collect()
+    one_per_episode(
+        path,
+        list.into_iter()
+            .filter(|(found, _)| (found.season, found.number) > (own.season, own.number)),
+    )
+    .into_iter()
+    .map(|(_, path)| path)
+    .collect()
+}
+
+fn one_per_episode(
+    path: &Path,
+    list: impl Iterator<Item = (Episode, PathBuf)>,
+) -> Vec<(Episode, PathBuf)> {
+    let name = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    let current = name(path);
+    let likeness = |candidate: &Path| {
+        current
+            .chars()
+            .rev()
+            .zip(name(candidate).chars().rev())
+            .take_while(|(x, y)| x == y)
+            .count()
+    };
+    let mut picked: Vec<(Episode, PathBuf)> = Vec::new();
+    for (found, candidate) in list {
+        match picked.last_mut() {
+            Some((last, kept)) if (last.season, last.number) == (found.season, found.number) => {
+                if likeness(&candidate) > likeness(kept) {
+                    *kept = candidate;
+                }
+            }
+            _ => picked.push((found, candidate)),
+        }
+    }
+    picked
 }
 
 fn partners(path: &Path) -> Vec<PathBuf> {
     let Some((own, list)) = episodes(path) else {
         return Vec::new();
     };
-    let season: Vec<_> = list
-        .into_iter()
-        .filter(|(found, _)| found.season == own.season && found.number != own.number)
-        .collect();
+    let season = one_per_episode(
+        path,
+        list.into_iter()
+            .filter(|(found, _)| found.season == own.season && found.number != own.number),
+    );
     let next = season.iter().find(|(found, _)| found.number > own.number);
     let previous = season
         .iter()
@@ -594,7 +809,7 @@ mod tests {
         };
         let a = fingerprint(&episode(1, 25.0, 30.0));
         let b = fingerprint(&episode(3, 61.3, 20.0));
-        let shared = longest_shared(&a, &b).expect("theme match");
+        let shared = longest_shared(&a, &b, |_| true).expect("theme match");
         assert!((shared.a as f64 * FRAME - 25.0).abs() < 0.5, "{shared:?}");
         assert!((shared.b as f64 * FRAME - 61.3).abs() < 0.5, "{shared:?}");
         assert!((shared.len as f64 * FRAME - 40.0).abs() < 1.0, "{shared:?}");
@@ -604,10 +819,113 @@ mod tests {
     fn unrelated_audio_and_silence_do_not_match() {
         let a = fingerprint(&noise(11, 60.0));
         let b = fingerprint(&noise(12, 60.0));
-        assert!(longest_shared(&a, &b).is_none_or(|shared| (shared.len as f64 * FRAME) < 5.0));
+        assert!(
+            longest_shared(&a, &b, |_| true).is_none_or(|shared| (shared.len as f64 * FRAME) < 5.0)
+        );
         let silence = fingerprint(&vec![0.0; RATE * 60]);
         assert!(silence.iter().all(Option::is_none));
-        assert!(longest_shared(&silence, &silence).is_none());
+        assert!(longest_shared(&silence, &silence, |_| true).is_none());
+    }
+
+    fn print_of(samples: &[f32]) -> Print {
+        Print {
+            frames: fingerprint(samples),
+            offset: 0.0,
+            duration: samples.len() as f64 / RATE as f64,
+        }
+    }
+
+    #[test]
+    fn credits_must_run_to_the_end_of_both_episodes() {
+        let scene = tone_mix(21, 25.0);
+        let credits = tone_mix(22, 30.0);
+        let episode = |seed: u64, scene_at: f64, closing: &[f32]| {
+            let mut samples = noise(seed, scene_at);
+            samples.extend(&scene);
+            samples.extend(noise(seed + 1, 300.0 - scene_at - 25.0));
+            samples.extend(closing);
+            samples
+        };
+        let a = print_of(&episode(31, 200.0, &credits));
+        let b = print_of(&episode(41, 230.0, &credits));
+        let start = shared_credits(&a, &b).expect("credits");
+        assert!((start - 300.0).abs() < 1.0, "{start}");
+        let tail = noise(51, 30.0);
+        let other_tail = noise(52, 30.0);
+        let c = print_of(&episode(61, 200.0, &tail));
+        let d = print_of(&episode(71, 230.0, &other_tail));
+        assert_eq!(shared_credits(&c, &d), None);
+        let long_scene = tone_mix(23, 48.0);
+        let short_credits = tone_mix(24, 24.0);
+        let aligned = |seed: u64, lead: f64| {
+            let mut samples = noise(seed, lead);
+            samples.extend(&long_scene);
+            samples.extend(noise(seed + 1, 52.0));
+            samples.extend(&short_credits);
+            samples
+        };
+        let e = print_of(&aligned(81, 200.0));
+        let f = print_of(&aligned(91, 230.0));
+        let start = shared_credits(&e, &f).expect("credits behind a longer scene");
+        assert!((start - 300.0).abs() < 1.0, "{start}");
+    }
+
+    #[test]
+    fn later_episodes_keep_one_release_per_episode() {
+        let dir = std::env::temp_dir().join(format!("reel-releases-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "Show.S01E02.1080p.WEB.mkv",
+            "Show.S01E03.720p.HDTV.mkv",
+            "Show.S01E03.1080p.WEB.mkv",
+            "Show.S01E04.720p.HDTV.mkv",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let names: Vec<String> = later_episodes(&dir.join("Show.S01E02.1080p.WEB.mkv"))
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["Show.S01E03.1080p.WEB.mkv", "Show.S01E04.720p.HDTV.mkv"]
+        );
+        let partner_names: Vec<String> = partners(&dir.join("Show.S01E02.1080p.WEB.mkv"))
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            partner_names,
+            ["Show.S01E03.1080p.WEB.mkv", "Show.S01E04.720p.HDTV.mkv"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cached_markers_expire_when_comparison_episodes_change() {
+        let own = Stamp {
+            path: "E01.mkv".into(),
+            size: 10,
+            modified: 1,
+        };
+        let partner = Stamp {
+            path: "E02.mkv".into(),
+            size: 20,
+            modified: 2,
+        };
+        let cached = Markers {
+            version: VERSION,
+            size: 10,
+            modified: 1,
+            ..Markers::default()
+        };
+        assert!(cached.current(&own, &[]));
+        assert!(!cached.current(&own, std::slice::from_ref(&partner)));
+        let stale = Markers {
+            version: VERSION - 1,
+            ..cached.clone()
+        };
+        assert!(!stale.current(&own, &[]));
     }
 
     #[test]
@@ -623,6 +941,18 @@ mod tests {
             parsed("Anime - Ep.05 [1080p]"),
             Some(("anime".into(), 0, 5))
         );
+        assert_eq!(
+            parsed("[SubsPlease] Sousou no Frieren - 05 (1080p) [ABCD1234]"),
+            Some(("sousounofrieren".into(), 0, 5))
+        );
+        assert_eq!(parsed("Show - 12v2 [720p]"), Some(("show".into(), 0, 12)));
+        assert_eq!(
+            parsed("[Erai-raws] Sousou no Frieren - 06 [1080p]"),
+            parsed("[SubsPlease] Sousou no Frieren - 06 (1080p) [ABCD1234]")
+        );
+        assert_eq!(parsed("[Series A] S01E01"), Some(("seriesa".into(), 1, 1)));
+        assert_eq!(parsed("Blade Runner - 2049"), None);
+        assert_eq!(parsed("Some Movie - 2019 Remaster"), None);
         assert_eq!(parsed("Movie.2019.1080p.x264"), None);
         assert_eq!(parsed("Blade Runner 2049"), None);
         assert_eq!(parsed("1920x1080 sample"), None);
@@ -667,7 +997,11 @@ mod tests {
         let mpv = PathBuf::from(std::env::var("REEL_MPV").unwrap());
         let media = PathBuf::from(std::env::var("REEL_MARKER_SAMPLE").unwrap());
         let started = std::time::Instant::now();
-        let result = analyze(&mpv, &media);
+        let stamps: Vec<Stamp> = partners(&media)
+            .iter()
+            .filter_map(|partner| stamp(partner))
+            .collect();
+        let result = analyze(&mpv, &media, &stamps, &mut Prints::default(), &|| false);
         println!("{:?} in {:?}", result, started.elapsed());
     }
 }

@@ -27,10 +27,6 @@ pub struct Markers {
     pub credits_start: Option<f64>,
 }
 
-pub fn active_skip(state: &PlayerState, time: f64) -> Option<SkipPrompt> {
-    active_skip_with_markers(state, time, Markers::default())
-}
-
 pub fn active_skip_with_markers(
     state: &PlayerState,
     time: f64,
@@ -41,14 +37,15 @@ pub fn active_skip_with_markers(
     }
     let valid = |range: &IntroRange| range.valid_for(state.duration);
     let saved = markers.saved_intro.filter(valid);
-    let detected = markers
-        .detected_intro
-        .filter(valid)
-        .filter(|_| saved.is_none() && !has_labeled_intro(state));
-    if let Some(range) = saved
-        .or(detected)
-        .filter(|range| (range.start..range.end).contains(&time))
-    {
+    let inside = |range: &IntroRange| (range.start..range.end).contains(&time);
+    let detected = || {
+        markers
+            .detected_intro
+            .filter(valid)
+            .filter(inside)
+            .filter(|_| saved.is_none() && !has_labeled_intro(state))
+    };
+    if let Some(range) = saved.filter(inside).or_else(detected) {
         return Some(SkipPrompt {
             label: "Skip intro",
             target: SkipTarget::Seek(range.end),
@@ -518,6 +515,10 @@ mod tests {
                 target: SkipTarget::NextEpisode,
             })
         );
+    }
+
+    fn active_skip(state: &PlayerState, time: f64) -> Option<SkipPrompt> {
+        active_skip_with_markers(state, time, Markers::default())
     }
 
     fn saved(intro: IntroRange) -> Markers {

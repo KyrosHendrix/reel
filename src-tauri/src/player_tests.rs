@@ -128,16 +128,32 @@ fn detected_markers_reach_the_view_and_can_be_ignored() {
     assert_eq!(p.view().detected_intro, detected.intro);
     assert_eq!(p.view().credits_start, Some(3285.7));
     let store = p.preferences_path.with_file_name("markers.json");
-    markers::edit_store(&store, |entries| {
-        entries.insert(media.into(), detected.clone());
-    })
-    .unwrap();
     p.dispatch(Action::ClearIntro { path: media.into() })
         .unwrap();
     assert_eq!(p.view().detected_intro, None);
     assert_eq!(p.view().credits_start, Some(3285.7));
     let saved: BTreeMap<String, Markers> = read_json_or_default(&store).unwrap();
     assert!(saved[media].intro_dismissed);
+    assert_eq!(saved[media].version, 0);
+    markers::edit_store(&store, |entries| {
+        entries.insert(
+            media.into(),
+            Markers {
+                size: 1,
+                modified: 1,
+                ..Markers::default()
+            },
+        );
+    })
+    .unwrap();
+    p.dispatch(Action::ClearIntro { path: media.into() })
+        .unwrap();
+    let replaced: BTreeMap<String, Markers> = read_json_or_default(&store).unwrap();
+    assert_eq!(
+        (replaced[media].size, replaced[media].intro),
+        (detected.size, detected.intro)
+    );
+    assert!(replaced[media].intro_dismissed);
     p.state.path = Some("other.mkv".into());
     assert!(p
         .dispatch(Action::ClearIntro { path: media.into() })
