@@ -5,7 +5,9 @@ use percent_encoding::percent_decode_str;
 use reel_model::{Action, PlaybackProgress, TrackType, View};
 use serde_json::Value;
 
-pub use skip::{active_skip, SkipPrompt, SkipTarget};
+pub use skip::{
+    active_skip, active_skip_with_intro, intro_from_current_chapter, SkipPrompt, SkipTarget,
+};
 pub use title::display_title;
 
 pub fn clock(seconds: f64) -> String {

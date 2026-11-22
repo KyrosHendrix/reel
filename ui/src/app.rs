@@ -9,12 +9,13 @@ use gloo::{
     timers::callback::{Interval, Timeout},
 };
 use reel_model::{
-    Action, Adjustment, AspectRatio, DelayTrack, PlaybackProgress, QueueEntry, SubtitleAppearance,
-    TrackType, View,
+    Action, Adjustment, AspectRatio, DelayTrack, IntroRange, PlaybackProgress, QueueEntry,
+    SubtitleAppearance, TrackType, View,
 };
 use reel_ui::{
-    accept_revision, active_skip, clock, display_title, file_name, pasted_path, record_progress,
-    repeat_label, replaces_preview, shortcut, PointerWake, Shortcut, SkipTarget,
+    accept_revision, active_skip_with_intro, clock, display_title, file_name,
+    intro_from_current_chapter, pasted_path, record_progress, repeat_label, replaces_preview,
+    shortcut, PointerWake, Shortcut, SkipTarget,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -33,6 +34,7 @@ pub enum Panel {
     Speed,
     Appearance,
     Video,
+    Intro,
 }
 
 #[derive(Deserialize)]
@@ -67,6 +69,7 @@ pub enum Msg {
     Cinema,
     Panel(Panel),
     ClosePanel,
+    MarkIntroStart,
     FontMenu,
     Help(bool),
     Fullscreen,
@@ -90,6 +93,7 @@ pub struct App {
     queue_action: Callback<Action>,
     sequence: u64,
     appearance: Option<(u64, SubtitleAppearance)>,
+    intro_start: Option<f64>,
     subscriptions: Vec<bridge::Subscription>,
     _listeners: Vec<EventListener>,
     _tick: Interval,
@@ -158,6 +162,12 @@ impl App {
             progress.apply_to(&mut view);
         }
         let title_changed = self.view.state.media_title != view.state.media_title;
+        if self.view.state.path != view.state.path
+            || self.view.intro_range != view.intro_range
+            || view.state.idle_active
+        {
+            self.intro_start = None;
+        }
         self.revision = Some(view.revision);
         self.view = view;
         if self.view.state.idle_active {
@@ -277,10 +287,14 @@ impl App {
         self.wake();
         self.focus_after_render = Some(
             match panel {
-                Some(Panel::Tracks | Panel::Speed | Panel::Video) => "#menu button:not(:disabled)",
+                Some(Panel::Tracks | Panel::Speed | Panel::Video | Panel::Intro) => {
+                    "#menu button:not(:disabled)"
+                }
                 Some(Panel::Appearance) => "#appearance button",
                 None if previous == Some(Panel::Speed) => "button[aria-label='Playback speed']",
-                None if previous == Some(Panel::Video) => "button[aria-label='Video adjustments']",
+                None if matches!(previous, Some(Panel::Video | Panel::Intro)) => {
+                    "button[aria-label='Video adjustments']"
+                }
                 None => "button[aria-label='Subtitles and audio']",
             }
             .into(),
@@ -427,6 +441,18 @@ impl App {
         ctx.link().callback(move |_| Msg::Action(action.clone()))
     }
 
+    fn intro_position(&self) -> Option<f64> {
+        let state = &self.view.state;
+        (!state.idle_active
+            && state.video_params.is_some()
+            && state.path.is_some()
+            && !state.seeking
+            && !state.paused_for_cache
+            && self.scrub.is_none()
+            && (0.0..state.duration).contains(&state.time_pos))
+        .then_some(state.time_pos)
+    }
+
     fn choose(&self, ctx: &Context<Self>, action: Action) -> Callback<MouseEvent> {
         let link = ctx.link().clone();
         Callback::from(move |_| {
@@ -548,6 +574,7 @@ impl Component for App {
             queue_action: ctx.link().callback(Msg::Action),
             sequence: 0,
             appearance: None,
+            intro_start: None,
             subscriptions: vec![],
             _listeners: listeners,
             _tick: tick,
@@ -746,6 +773,15 @@ impl Component for App {
                 Some(panel)
             }),
             Msg::ClosePanel => self.set_panel(None),
+            Msg::MarkIntroStart => {
+                let Some(time) = self.intro_position() else {
+                    return false;
+                };
+                self.intro_start = Some(time);
+                self.set_panel(None);
+                ctx.link()
+                    .send_message(Msg::Notice(format!("Intro start marked at {}", clock(time))));
+            }
             Msg::FontMenu => {
                 self.font_menu = !self.font_menu;
                 self.focus_after_render = Some(
@@ -919,7 +955,7 @@ impl Component for App {
             && self.panel.is_none()
             && !self.help
             && self.scrub.is_none())
-        .then(|| active_skip(state, state.time_pos))
+        .then(|| active_skip_with_intro(state, state.time_pos, self.view.intro_range))
         .flatten();
         let skip_action = skip_prompt.map(|prompt| {
             let duration = state.duration;
@@ -1205,7 +1241,7 @@ impl App {
                             <button class="icon-button" data-menu-trigger="" aria-label="Subtitles and audio" title="Subtitles and audio" aria-expanded={(self.panel == Some(Panel::Tracks) || self.panel == Some(Panel::Appearance)).to_string()}
                                 onclick={ctx.link().callback(|_| Msg::Panel(Panel::Tracks))}><Icon name="captions"/></button>
                             <button class="speed" data-menu-trigger="" aria-label="Playback speed" title="Playback speed" aria-expanded={(self.panel == Some(Panel::Speed)).to_string()} onclick={ctx.link().callback(|_| Msg::Panel(Panel::Speed))}>{format!("{}×", state.speed)}</button>
-                            <button class="icon-button" data-menu-trigger="" aria-label="Video adjustments" title="Video adjustments" aria-expanded={(self.panel == Some(Panel::Video)).to_string()} disabled={state.video_params.is_none()}
+                            <button class="icon-button" data-menu-trigger="" aria-label="Video adjustments" title="Video adjustments" aria-expanded={matches!(self.panel, Some(Panel::Video | Panel::Intro)).to_string()} disabled={state.video_params.is_none()}
                                 onclick={ctx.link().callback(|_| Msg::Panel(Panel::Video))}><Icon name="video-adjustments"/></button>
                             <IconButton label="Queue" icon="queue" expanded={self.queue} onclick={ctx.link().callback(|_| Msg::Queue)}/>
                             <IconButton label={if self.fullscreen { "Exit full screen" } else { "Full screen" }} icon={if self.fullscreen { "shrink" } else { "expand" }} onclick={ctx.link().callback(|_| Msg::Fullscreen)}/>
@@ -1228,6 +1264,7 @@ impl App {
         let label = match panel {
             Panel::Speed => "Playback speed",
             Panel::Video => "Video adjustments",
+            Panel::Intro => "Intro timing",
             _ => "Subtitles and audio",
         };
         html! {
@@ -1271,6 +1308,9 @@ impl App {
                         <button role="menuitem" onclick={self.action(ctx, Action::RotateVideo { reset: false })}>{"Rotate 90°"}</button>
                         <button role="menuitem" aria-label="Reset rotation" onclick={self.action(ctx, Action::RotateVideo { reset: true })}>{"Reset"}</button>
                     </div>
+                    <button role="menuitem" onclick={ctx.link().callback(|_| Msg::Panel(Panel::Intro))}>{"Intro timing…"}</button>
+                } else if panel == Panel::Intro {
+                    {self.intro_controls(ctx)}
                 } else {
                     {self.delay_controls(ctx, DelayTrack::Subtitle, "Subtitle delay", state.sub_delay)}
                     {self.delay_controls(ctx, DelayTrack::Audio, "Audio delay", state.audio_delay)}
@@ -1291,6 +1331,58 @@ impl App {
                     }
                 }
             </div>
+        }
+    }
+
+    fn intro_controls(&self, ctx: &Context<Self>) -> Html {
+        let state = &self.view.state;
+        let Some(path) = state.path.as_ref().filter(|_| !state.idle_active) else {
+            return html! { <h3>{"Open a video to set intro timing"}</h3> };
+        };
+        let position = self.intro_position();
+        let saved = self.view.intro_range;
+        let start = self.intro_start.or_else(|| saved.map(|range| range.start));
+        let chapter = position.and_then(|time| intro_from_current_chapter(state, time));
+        let marked = start
+            .zip(position)
+            .map(|(start, end)| IntroRange { start, end })
+            .filter(|range| range.valid_for(state.duration));
+        let save = |range| {
+            self.choose(
+                ctx,
+                Action::SaveIntro {
+                    path: path.clone(),
+                    range,
+                },
+            )
+        };
+        let heading = if let Some(start) = self.intro_start {
+            format!("Intro start marked at {}", clock(start))
+        } else if let Some(range) = saved {
+            format!("Saved intro {}–{}", clock(range.start), clock(range.end))
+        } else {
+            "Intro timing".into()
+        };
+        html! {
+            <>
+                <h3>{heading}</h3>
+                if let Some(range) = chapter {
+                    <button role="menuitem" onclick={save(range)}>
+                        {format!("Use current chapter ({}–{})", clock(range.start), clock(range.end))}
+                    </button>
+                }
+                <button role="menuitem" disabled={position.is_none()} onclick={ctx.link().callback(|_| Msg::MarkIntroStart)}>
+                    {"Mark intro start"}
+                </button>
+                <button role="menuitem" disabled={marked.is_none()} onclick={marked.map(save)}>
+                    {"Mark intro end"}
+                </button>
+                if saved.is_some() {
+                    <button role="menuitem" onclick={self.choose(ctx, Action::ClearIntro { path: path.clone() })}>
+                        {"Clear saved intro"}
+                    </button>
+                }
+            </>
         }
     }
 

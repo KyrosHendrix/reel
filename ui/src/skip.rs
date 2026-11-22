@@ -1,4 +1,4 @@
-use reel_model::{repeats, PlayerState};
+use reel_model::{repeats, IntroRange, PlayerState};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SkipTarget {
@@ -21,29 +21,31 @@ enum SegmentKind {
 }
 
 pub fn active_skip(state: &PlayerState, time: f64) -> Option<SkipPrompt> {
-    if state.idle_active || !time.is_finite() || state.duration <= 0.0 || state.chapter_list.is_empty()
-    {
+    active_skip_with_intro(state, time, None)
+}
+
+pub fn active_skip_with_intro(
+    state: &PlayerState,
+    time: f64,
+    intro_range: Option<IntroRange>,
+) -> Option<SkipPrompt> {
+    if state.idle_active || !time.is_finite() || state.duration <= 0.0 {
         return None;
     }
-
-    let mut chapters: Vec<(f64, Option<&str>)> = state
-        .chapter_list
-        .iter()
-        .filter(|chapter| chapter.time.is_finite() && chapter.time >= 0.0)
-        .map(|chapter| (chapter.time, chapter.title.as_deref()))
-        .collect();
-    if chapters.is_empty() {
-        return None;
+    let intro_range = intro_range.filter(|range| range.valid_for(state.duration));
+    if let Some(range) = intro_range.filter(|range| (range.start..range.end).contains(&time)) {
+        return Some(SkipPrompt {
+            label: "Skip intro",
+            target: SkipTarget::Seek(range.end),
+        });
     }
-    chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let index = chapters.iter().rposition(|(start, _)| *start <= time)?;
-    let (start, title) = chapters[index];
+    let ChapterAt {
+        start,
+        title,
+        next_start,
+    } = chapter_at(state, time)?;
     let title = title?;
-    let next_start = chapters
-        .get(index + 1)
-        .map(|(next, _)| *next)
-        .filter(|&next| next > start && next < state.duration - 0.25);
     let end = next_start.unwrap_or(state.duration);
     let len = end - start;
     if len < 2.0 {
@@ -56,10 +58,11 @@ pub fn active_skip(state: &PlayerState, time: f64) -> Option<SkipPrompt> {
             label: "Skip recap",
             target: SkipTarget::Seek(next),
         }),
-        SegmentKind::Intro => next_start.map(|next| SkipPrompt {
+        SegmentKind::Intro if intro_range.is_none() => next_start.map(|next| SkipPrompt {
             label: "Skip intro",
             target: SkipTarget::Seek(next),
         }),
+        SegmentKind::Intro => None,
         SegmentKind::Credits => {
             if let Some(next) = next_start {
                 Some(SkipPrompt {
@@ -91,6 +94,41 @@ pub fn active_skip(state: &PlayerState, time: f64) -> Option<SkipPrompt> {
             }
         }
     }
+}
+
+pub fn intro_from_current_chapter(state: &PlayerState, time: f64) -> Option<IntroRange> {
+    let chapter = chapter_at(state, time)?;
+    let range = IntroRange {
+        start: chapter.start,
+        end: chapter.next_start?,
+    };
+    range.valid_for(state.duration).then_some(range)
+}
+
+struct ChapterAt<'a> {
+    start: f64,
+    title: Option<&'a str>,
+    next_start: Option<f64>,
+}
+
+fn chapter_at(state: &PlayerState, time: f64) -> Option<ChapterAt<'_>> {
+    let mut chapters: Vec<_> = state
+        .chapter_list
+        .iter()
+        .filter(|chapter| chapter.time.is_finite() && chapter.time >= 0.0)
+        .collect();
+    chapters.sort_by(|a, b| a.time.total_cmp(&b.time));
+    let index = chapters.iter().rposition(|chapter| chapter.time <= time)?;
+    let chapter = chapters[index];
+    let next_start = chapters
+        .get(index + 1)
+        .map(|next| next.time)
+        .filter(|&next| next > chapter.time && next < state.duration - 0.25);
+    Some(ChapterAt {
+        start: chapter.time,
+        title: chapter.title.as_deref(),
+        next_start,
+    })
 }
 
 fn has_next_episode(state: &PlayerState) -> bool {
@@ -253,10 +291,7 @@ fn strip_leading_chapter_prefix(input: &str) -> String {
             break;
         }
     }
-    let digit_end = s
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let digit_end = s.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digit_end > 0 && digit_end <= 3 {
         let after = &s[digit_end..];
         let trimmed = after.trim_start();
@@ -293,7 +328,12 @@ mod tests {
         }
     }
 
-    fn state_with(chapters: Vec<Chapter>, duration: f64, playlist_len: usize, current: usize) -> PlayerState {
+    fn state_with(
+        chapters: Vec<Chapter>,
+        duration: f64,
+        playlist_len: usize,
+        current: usize,
+    ) -> PlayerState {
         let playlist: Arc<[QueueEntry]> = (0..playlist_len)
             .map(|i| QueueEntry {
                 id: i as i64,
@@ -435,6 +475,62 @@ mod tests {
             Some(SkipPrompt {
                 label: "Next episode",
                 target: SkipTarget::NextEpisode,
+            })
+        );
+    }
+
+    #[test]
+    fn saved_intro_shows_a_prompt_with_generic_or_missing_chapters() {
+        let intro = IntroRange {
+            start: 100.0,
+            end: 191.0,
+        };
+        for chapters in [
+            vec![
+                chapter(0.0, "Scene 1"),
+                chapter(100.0, "Scene 2"),
+                chapter(191.0, "Scene 3"),
+            ],
+            vec![],
+        ] {
+            let state = state_with(chapters, 3332.0, 1, 0);
+            let chapter_range = (!state.chapter_list.is_empty()).then_some(intro);
+            assert_eq!(intro_from_current_chapter(&state, 120.954), chapter_range);
+            assert_eq!(active_skip_with_intro(&state, 99.9, Some(intro)), None);
+            assert_eq!(
+                active_skip_with_intro(&state, 120.954, Some(intro)),
+                Some(SkipPrompt {
+                    label: "Skip intro",
+                    target: SkipTarget::Seek(191.0),
+                })
+            );
+            assert_eq!(active_skip_with_intro(&state, 191.0, Some(intro)), None);
+        }
+    }
+
+    #[test]
+    fn saved_intro_overrides_a_labeled_intro_and_preserves_other_skips() {
+        let state = state_with(
+            vec![
+                chapter(0.0, "Intro"),
+                chapter(90.0, "Episode"),
+                chapter(240.0, "End Credits"),
+                chapter(280.0, "Epilogue"),
+            ],
+            300.0,
+            1,
+            0,
+        );
+        let intro = IntroRange {
+            start: 10.0,
+            end: 80.0,
+        };
+        assert_eq!(active_skip_with_intro(&state, 85.0, Some(intro)), None);
+        assert_eq!(
+            active_skip_with_intro(&state, 250.0, Some(intro)),
+            Some(SkipPrompt {
+                label: "Skip credits",
+                target: SkipTarget::Seek(280.0),
             })
         );
     }

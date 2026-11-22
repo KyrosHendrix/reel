@@ -278,6 +278,20 @@ pub struct View {
     pub state: PlayerState,
     pub preferences: Preferences,
     pub saved_playlists: Arc<[String]>,
+    #[serde(default)]
+    pub intro_range: Option<IntroRange>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct IntroRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+impl IntroRange {
+    pub fn valid_for(self, duration: f64) -> bool {
+        duration.is_finite() && self.start >= 0.0 && self.start < self.end && self.end < duration
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -385,6 +399,13 @@ pub enum Action {
     },
     RotateVideo {
         reset: bool,
+    },
+    SaveIntro {
+        path: String,
+        range: IntroRange,
+    },
+    ClearIntro {
+        path: String,
     },
     Screenshot,
     SetSubtitleAppearance {
