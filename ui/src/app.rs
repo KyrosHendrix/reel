@@ -9,7 +9,7 @@ use gloo::{
     timers::callback::{Interval, Timeout},
 };
 use reel_model::{
-    Action, Adjustment, AspectRatio, DelayTrack, IntroRange, PlaybackProgress, QueueEntry,
+    Action, Adjustment, AspectRatio, Chapter, DelayTrack, IntroRange, PlaybackProgress, QueueEntry,
     SubtitleAppearance, TrackType, View,
 };
 use reel_ui::{
@@ -78,7 +78,6 @@ pub enum Msg {
     WindowState(bool, bool),
     Fit(String),
     Scrub(f64, bool),
-    Hover(Option<f64>),
     SurfaceDown(PointerEvent),
     SurfaceMove(PointerEvent),
     SurfaceClick,
@@ -114,7 +113,6 @@ pub struct App {
     press: Option<(i32, i32)>,
     scrub: Option<f64>,
     scrub_request: Option<u64>,
-    hover: Option<f64>,
     fitted: Option<String>,
     margin: f64,
     controls_margin: Option<f64>,
@@ -595,7 +593,6 @@ impl Component for App {
             press: None,
             scrub: None,
             scrub_request: None,
-            hover: None,
             fitted: None,
             margin: -1.0,
             controls_margin: None,
@@ -756,7 +753,6 @@ impl Component for App {
                 self.queue_playlists = false;
                 self.set_panel(None);
                 self.press = None;
-                self.hover = None;
                 self.dropping = false;
                 self.focus_after_render = Some("#cinema-toggle".into());
             }
@@ -836,7 +832,6 @@ impl Component for App {
                     }
                 }
             }
-            Msg::Hover(value) => self.hover = value,
             Msg::SurfaceDown(event) => {
                 if event.button() == 0 {
                     self.press = Some((event.client_x(), event.client_y()));
@@ -1187,6 +1182,78 @@ fn queue_panel(props: &QueueProps) -> Html {
     }
 }
 
+#[derive(Properties, PartialEq)]
+struct SeekTimelineProps {
+    time: f64,
+    duration: f64,
+    buffered: f64,
+    chapters: Vec<Chapter>,
+    oninput: Callback<f64>,
+    oncommit: Callback<f64>,
+}
+
+#[function_component(SeekTimeline)]
+fn seek_timeline(props: &SeekTimelineProps) -> Html {
+    let duration = props.duration;
+    let rail = use_node_ref();
+    let hover = use_state_eq(|| None::<f64>);
+    let move_pointer = {
+        let rail = rail.clone();
+        let hover = hover.clone();
+        Callback::from(move |event: PointerEvent| {
+            if let Some(rail) = rail.cast::<Element>() {
+                let rect = rail.get_bounding_client_rect();
+                if rect.width() > 0.0 {
+                    hover.set(Some(
+                        ((f64::from(event.client_x()) - rect.left()) / rect.width())
+                            .clamp(0.0, 1.0),
+                    ));
+                }
+            }
+        })
+    };
+    let leave = {
+        let hover = hover.clone();
+        Callback::from(move |_: PointerEvent| hover.set(None))
+    };
+    let preview = hover.filter(|_| duration > 0.0).map(|fraction| {
+        let seconds = fraction * duration;
+        let chapter = props
+            .chapters
+            .iter()
+            .rev()
+            .find(|chapter| chapter.time <= seconds)
+            .and_then(|chapter| chapter.title.as_deref());
+        (seconds, chapter)
+    });
+    let position = format!("--seek-position:{}%", hover.unwrap_or_default() * 100.0);
+    let time_label = preview.map(|(seconds, _)| clock(seconds));
+    let chapter_title = preview.and_then(|(_, title)| title);
+    let buffered = if duration > 0.0 {
+        (props.buffered / duration * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    html! {
+        <div id="seek-area" ref={rail} onpointermove={move_pointer} onpointerleave={leave}>
+            <div class="buffer" role="progressbar" aria-label="Buffered" aria-valuemin="0" aria-valuemax="100"
+                aria-valuenow={buffered.to_string()} style={format!("width:{buffered}%")}/>
+            <Slider label="Seek" value={props.time.min(duration.max(1.0))} max={duration.max(1.0)} step={0.1} disabled={duration <= 0.0}
+                text={format!("{} of {}", clock(props.time), clock(duration))}
+                oninput={props.oninput.clone()} oncommit={props.oncommit.clone()}/>
+            if duration > 0.0 {
+                <div class="chapters" aria-hidden="true">{for props.chapters.iter().filter(|c| c.time > 0.0).map(|c| html! { <i style={format!("left:{}%", c.time / duration * 100.0)}/> })}</div>
+            }
+            <div class="seek-tooltip" hidden={preview.is_none()} aria-hidden="true" style={position}>
+                <div class="seek-tooltip-content">
+                    {time_label}
+                    if let Some(title) = chapter_title { <span class="muted">{title}</span> }
+                </div>
+            </div>
+        </div>
+    }
+}
+
 impl App {
     fn controls_view(&self, ctx: &Context<Self>, playback_title: Option<&str>) -> Html {
         let state = &self.view.state;
@@ -1196,39 +1263,16 @@ impl App {
             .playlist
             .last()
             .is_some_and(|entry| entry.current == Some(true));
-        let hover = ctx.link().callback(move |event: PointerEvent| {
-            let rect = document()
-                .get_element_by_id("seek-area")
-                .unwrap()
-                .get_bounding_client_rect();
-            Msg::Hover(Some(
-                ((f64::from(event.client_x()) - rect.left()) / rect.width()).clamp(0.0, 1.0)
-                    * duration,
-            ))
-        });
         html! {
             <section id="controls" data-player-chrome="" aria-label="Playback controls">
                 if let Some(title) = playback_title {
                     <h1 id="playback-title" dir="auto">{title}</h1>
                 }
                 <fieldset class="seek-row" disabled={self.cinema}>
-                    <div id="seek-area" onpointermove={hover} onpointerleave={ctx.link().callback(|_| Msg::Hover(None))}>
-                        <div class="buffer" role="progressbar" aria-label="Buffered" aria-valuemin="0" aria-valuemax="100"
-                            aria-valuenow={(if duration > 0.0 { state.demuxer_cache_time / duration * 100.0 } else { 0.0 }).clamp(0.0, 100.0).to_string()}
-                            style={format!("width:{}%", if duration > 0.0 { (state.demuxer_cache_time / duration * 100.0).clamp(0.0, 100.0) } else { 0.0 })}/>
-                        <Slider label="Seek" value={time.min(duration.max(1.0))} max={duration.max(1.0)} step={0.1} disabled={duration <= 0.0}
-                            text={format!("{} of {}", clock(time), clock(duration))}
+                    if !self.cinema {
+                        <SeekTimeline {time} {duration} buffered={state.demuxer_cache_time} chapters={state.chapter_list.clone()}
                             oninput={ctx.link().callback(|value| Msg::Scrub(value, false))} oncommit={ctx.link().callback(|value| Msg::Scrub(value, true))}/>
-                        if duration > 0.0 {
-                            <div class="chapters" aria-hidden="true">{for state.chapter_list.iter().filter(|c| c.time > 0.0).map(|c| html! { <i style={format!("left:{}%", c.time / duration * 100.0)}/> })}</div>
-                            if let Some(hover) = self.hover {
-                                <output class="seek-tooltip glass" style={format!("--seek-position:{}%", hover / duration * 100.0)}>
-                                    {clock(hover)}
-                                    if let Some(title) = state.chapter_list.iter().rev().find(|c| c.time <= hover).and_then(|c| c.title.as_ref()) { <span class="muted">{title}</span> }
-                                </output>
-                            }
-                        }
-                    </div>
+                    }
                     <span class="time">{clock(time)}</span>
                     <button class="time" aria-label="Toggle remaining time" onclick={self.action(ctx, Action::ToggleRemaining)}>
                         {if self.view.preferences.remaining { format!("-{}", clock(duration - time)) } else { clock(duration) }}
