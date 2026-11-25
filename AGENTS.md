@@ -1,1 +1,2 @@
 - Never write code comments in this repository, including inline, block, and documentation comments.
+- Bump Reel's application version when shipping an update. Keep `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and the `reel` package entry in `src-tauri/Cargo.lock` in sync.
