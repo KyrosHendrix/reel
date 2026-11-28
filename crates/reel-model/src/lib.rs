@@ -284,6 +284,21 @@ pub struct View {
     pub detected_intro: Option<IntroRange>,
     #[serde(default)]
     pub credits_start: Option<f64>,
+    #[serde(default)]
+    pub no_intro: Option<NoIntroReason>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoIntroReason {
+    Checking,
+    NotLocal,
+    Unreadable,
+    NotEpisode,
+    NothingToCompare,
+    NoSharedAudio,
+    NotLearned,
+    Ignored,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]

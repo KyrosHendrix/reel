@@ -76,6 +76,10 @@ The [glossary](GLOSSARY.md) defines the project's domain terms. [Decision record
 
 Press `?` in Reel to see the keyboard shortcuts.
 
-Reel stores preferences in `%APPDATA%\app.reel.player\preferences.json`. mpv configuration and resume positions remain in `%APPDATA%\app.reel.player\mpv`. Put `mpv.conf` in that directory to change rendering options. Existing native preferences take precedence over the one-time import of older webview preferences. Beside the preferences, `queue.json` holds the saved queue, `playlists.json` the named playlists, `intro-ranges.json` the saved intros, and `markers.json` detected intros and credits, including ignored intros.
+Reel stores preferences in `%APPDATA%\app.reel.player\preferences.json`. mpv configuration and resume positions remain in `%APPDATA%\app.reel.player\mpv`. Put `mpv.conf` in that directory to change rendering options. Existing native preferences take precedence over the one-time import of older webview preferences. Beside the preferences, `queue.json` holds the saved queue, `playlists.json` the named playlists, `intro-ranges.json` the saved intros, `markers.json` detected intros and credits, including ignored intros, and `intro-prints.json` the learned intros: audio fingerprints, at most two for each series and season.
+
+## Intro detection
+
+Reel finds an intro by matching audio, entirely on your computer. It compares an episode with other episodes of the same season in its folder. When that finds nothing, it looks for an intro it has already learned for the series, from an earlier detection or from an intro you marked. So the first episode Reel ever sees of a series, alone in its folder, has no detected intro. Mark its start and end under Video adjustments, Intro timing, and Reel can find the same opening in other episodes. The same menu says why a file has no intro.
 
 Native tests use `REEL_CONFIG_DIR` and a separate WebView2 profile to avoid changing your application data. The [interface migration record](docs/rust-ui-migration.md) describes the design and verification limits.

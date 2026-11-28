@@ -1,5 +1,6 @@
 use super::queue::{lock_for_update, read_json_or_default, write_json};
-use reel_model::IntroRange;
+use learned::{LearnedIntro, Origin};
+use reel_model::{IntroRange, NoIntroReason};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -22,7 +23,7 @@ const SIMILAR_BITS: u32 = 10;
 const SMOOTHING: usize = 15;
 const MIN_DENSITY: usize = 12;
 const MAX_GAP: usize = 31;
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const CREDITS_END_SLACK: f64 = 45.0;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(90);
 const RECENT_PRINTS: usize = 8;
@@ -41,6 +42,9 @@ pub struct Markers {
     pub intro: Option<IntroRange>,
     pub credits: Option<f64>,
     pub intro_dismissed: bool,
+    pub learned: Vec<String>,
+    pub matched: Option<String>,
+    pub no_intro: Option<NoIntroReason>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -51,10 +55,19 @@ pub struct Stamp {
 }
 
 impl Markers {
-    fn current(&self, own: &Stamp, partners: &[Stamp]) -> bool {
+    fn current(&self, own: &Stamp, partners: &[Stamp], learned: &[String]) -> bool {
+        let compared = self.intro.is_some() && self.matched.is_none();
         self.version == VERSION
             && (self.size, self.modified) == (own.size, own.modified)
             && self.partners == partners
+            && (compared || self.learned == learned)
+    }
+
+    fn without_intro(reason: NoIntroReason) -> Self {
+        Self {
+            no_intro: Some(reason),
+            ..Self::default()
+        }
     }
 }
 
@@ -103,7 +116,7 @@ pub fn spawn_analyzer(
             if let Some(markers) = markers_for(&mpv, &store, &media, &mut prints, &superseded) {
                 deliver(media.clone(), markers);
             }
-            queued = newer.into_inner().filter(|next| *next != media);
+            queued = newer.into_inner();
         }
     });
     sender
@@ -117,20 +130,30 @@ fn markers_for(
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Markers> {
     if media.contains("://") {
-        return None;
+        return Some(Markers::without_intro(NoIntroReason::NotLocal));
     }
     let path = Path::new(media);
-    let own = stamp(path)?;
+    let Some(own) = stamp(path) else {
+        return Some(Markers::without_intro(NoIntroReason::Unreadable));
+    };
     let partners: Vec<Stamp> = partners(path)
         .iter()
         .filter_map(|partner| stamp(partner))
         .collect();
+    let show = learned::show_of(path);
+    let library = store.with_file_name("intro-prints.json");
+    let known = show.as_ref().map_or_else(Vec::new, |show| {
+        let saved = store.with_file_name("intro-ranges.json");
+        learned::follow_saved_intros(&library, &saved, show, mpv, prints, cancelled);
+        learned::known(&library, show)
+    });
+    let ids: Vec<String> = known.iter().map(LearnedIntro::id).collect();
     let cached: BTreeMap<String, Markers> = read_json_or_default(store).unwrap_or_default();
     let previous = cached.get(media);
-    if let Some(markers) = previous.filter(|markers| markers.current(&own, &partners)) {
+    if let Some(markers) = previous.filter(|markers| markers.current(&own, &partners, &ids)) {
         return Some(markers.clone());
     }
-    let (mut markers, complete) = analyze(mpv, path, &partners, prints, cancelled)?;
+    let (mut markers, complete) = analyze(mpv, path, &partners, &known, prints, cancelled)?;
     if cancelled() {
         return None;
     }
@@ -138,6 +161,7 @@ fn markers_for(
     markers.size = own.size;
     markers.modified = own.modified;
     markers.partners = partners;
+    markers.learned = ids;
     let same_file = |entry: &Markers| {
         entry.intro_dismissed && (entry.size, entry.modified) == (own.size, own.modified)
     };
@@ -148,6 +172,14 @@ fn markers_for(
             entries.insert(media.to_string(), markers.clone());
         });
     }
+    let compared = markers.matched.is_none() && !markers.intro_dismissed;
+    if let (Some(show), Some(range), true) = (show, markers.intro, compared && complete) {
+        if let Ok(head) = prints.get(mpv, path, false, cancelled) {
+            if learned::search(&head, &known, show.season).is_none() {
+                let _ = learned::remember(&library, &show, Origin::Detected, own, range, &head);
+            }
+        }
+    }
     Some(markers)
 }
 
@@ -155,17 +187,41 @@ fn analyze(
     mpv: &Path,
     path: &Path,
     partners: &[Stamp],
+    known: &[LearnedIntro],
     prints: &mut Prints,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<(Markers, bool)> {
     let mut markers = Markers::default();
     let mut complete = true;
-    if partners.is_empty() {
-        return Some((markers, complete));
+    let Some(found) = path.file_stem().and_then(|stem| episode(stem.to_str()?)) else {
+        let reason = NoIntroReason::NotEpisode;
+        return Some((Markers::without_intro(reason), complete));
+    };
+    if partners.is_empty() && known.is_empty() {
+        let reason = if learned::show_of(path).is_some() {
+            NoIntroReason::NothingToCompare
+        } else {
+            NoIntroReason::NotEpisode
+        };
+        return Some((Markers::without_intro(reason), complete));
     }
-    let head = prints.get(mpv, path, false, cancelled).ok()?;
-    let tail = prints.get(mpv, path, true, cancelled).ok()?;
+    let unreadable =
+        || (!cancelled()).then(|| (Markers::without_intro(NoIntroReason::Unreadable), false));
+    let Ok(head) = prints.get(mpv, path, false, cancelled) else {
+        return unreadable();
+    };
+    let tail = if partners.is_empty() {
+        None
+    } else {
+        let Ok(tail) = prints.get(mpv, path, true, cancelled) else {
+            return unreadable();
+        };
+        Some(tail)
+    };
     for (tried, partner) in partners.iter().enumerate() {
+        let Some(tail) = &tail else {
+            break;
+        };
         let partner = Path::new(&partner.path);
         if tried < 2 {
             let other = prints.get(mpv, partner, false, cancelled);
@@ -185,7 +241,7 @@ fn analyze(
             let other = prints.get(mpv, partner, true, cancelled);
             complete &= other.is_ok();
             if let Ok(other) = other {
-                markers.credits = shared_credits(&tail, &other);
+                markers.credits = shared_credits(tail, &other);
             }
         }
         if cancelled() {
@@ -193,6 +249,18 @@ fn analyze(
         }
         if tried >= 1 && markers.credits.is_some() {
             break;
+        }
+    }
+    if markers.intro.is_none() {
+        if let Some((range, learned)) = learned::search(&head, known, found.season) {
+            markers.intro = Some(range);
+            markers.matched = Some(learned.source.path.clone());
+        } else {
+            markers.no_intro = Some(if partners.is_empty() {
+                NoIntroReason::NotLearned
+            } else {
+                NoIntroReason::NoSharedAudio
+            });
         }
     }
     Some((markers, complete))
@@ -775,6 +843,8 @@ fn partners(path: &Path) -> Vec<PathBuf> {
     partners
 }
 
+pub mod learned;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,13 +994,23 @@ mod tests {
             modified: 1,
             ..Markers::default()
         };
-        assert!(cached.current(&own, &[]));
-        assert!(!cached.current(&own, std::slice::from_ref(&partner)));
+        assert!(cached.current(&own, &[], &[]));
+        assert!(!cached.current(&own, std::slice::from_ref(&partner), &[]));
+        let learned = ["E01.mkv|10.000|80.000".to_string()];
+        assert!(!cached.current(&own, &[], &learned));
+        let compared = Markers {
+            intro: Some(IntroRange {
+                start: 10.0,
+                end: 80.0,
+            }),
+            ..cached.clone()
+        };
+        assert!(compared.current(&own, &[], &learned));
         let stale = Markers {
             version: VERSION - 1,
             ..cached.clone()
         };
-        assert!(!stale.current(&own, &[]));
+        assert!(!stale.current(&own, &[], &[]));
     }
 
     #[test]
@@ -997,6 +1077,179 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    struct Shelf {
+        root: PathBuf,
+        prints: Prints,
+    }
+
+    impl Shelf {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("reel-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Self {
+                root,
+                prints: Prints::default(),
+            }
+        }
+
+        fn add(&mut self, name: &str, samples: &[f32]) -> String {
+            let path = name
+                .split('/')
+                .fold(self.root.clone(), |path, part| path.join(part));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, name).unwrap();
+            for tail in [false, true] {
+                let key = stamp(&path).unwrap();
+                self.prints
+                    .recent
+                    .push_back((key, tail, Rc::new(print_of(samples))));
+            }
+            path.to_string_lossy().into_owned()
+        }
+
+        fn analyze(&mut self, media: &str) -> Markers {
+            let missing_mpv = self.root.join("no-mpv.exe");
+            let store = self.root.join("markers.json");
+            markers_for(&missing_mpv, &store, media, &mut self.prints, &|| false).unwrap()
+        }
+
+        fn save_intros(&self, ranges: &[(&str, f64, f64)]) {
+            let ranges: BTreeMap<&str, IntroRange> = ranges
+                .iter()
+                .map(|&(media, start, end)| (media, IntroRange { start, end }))
+                .collect();
+            write_json(&self.root.join("intro-ranges.json"), &ranges).unwrap();
+        }
+    }
+
+    impl Drop for Shelf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn with_theme(seed: u64, theme_seed: u64, before: f64) -> Vec<f32> {
+        let mut samples = noise(seed, before);
+        samples.extend(tone_mix(theme_seed, 40.0));
+        samples.extend(noise(seed + 1, 90.0 - before));
+        samples
+    }
+
+    fn assert_intro(markers: &Markers, start: f64) {
+        let range = markers.intro.expect("intro");
+        assert!((range.start - start).abs() < 1.0, "{range:?}");
+        assert!((range.end - start - 40.0).abs() < 1.0, "{range:?}");
+    }
+
+    #[test]
+    fn a_saved_intro_teaches_a_lone_episode_until_it_is_cleared() {
+        let mut shelf = Shelf::new("learned-saved");
+        let first = shelf.add("one/Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        let lone = shelf.add("two/Show.S01E02.mkv", &with_theme(3, 7, 45.0));
+        let new_theme = shelf.add("three/Show.S02E01.mkv", &with_theme(5, 900, 30.0));
+        let other_show = shelf.add("four/Other.S01E01.mkv", &with_theme(7, 7, 20.0));
+
+        let empty = shelf.analyze(&lone);
+        assert_eq!(
+            (empty.intro, empty.no_intro),
+            (None, Some(NoIntroReason::NothingToCompare))
+        );
+
+        shelf.save_intros(&[(&first, 25.0, 65.0)]);
+        shelf.analyze(&first);
+        let learned = shelf.analyze(&lone);
+        assert_intro(&learned, 45.0);
+        assert_eq!(learned.matched.as_deref(), Some(first.as_str()));
+        assert_eq!(
+            shelf.analyze(&new_theme).no_intro,
+            Some(NoIntroReason::NotLearned)
+        );
+        assert_eq!(
+            shelf.analyze(&other_show).no_intro,
+            Some(NoIntroReason::NothingToCompare)
+        );
+
+        shelf.save_intros(&[]);
+        assert_eq!(shelf.analyze(&lone).intro, None);
+        let unnamed = shelf.add("five/Episode 12.mkv", &with_theme(9, 7, 20.0));
+        assert_eq!(
+            shelf.analyze(&unnamed).no_intro,
+            Some(NoIntroReason::NotEpisode)
+        );
+    }
+
+    #[test]
+    fn a_detected_intro_is_learned_and_forgotten_when_rejected() {
+        let mut shelf = Shelf::new("learned-detected");
+        let first = shelf.add("season/Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        shelf.add("season/Show.S01E02.mkv", &with_theme(3, 7, 61.3));
+        let lone = shelf.add("alone/Show.S01E03.mkv", &with_theme(5, 7, 45.0));
+
+        let compared = shelf.analyze(&first);
+        assert_intro(&compared, 25.0);
+        assert_eq!(compared.matched, None);
+        let learned = shelf.analyze(&lone);
+        assert_intro(&learned, 45.0);
+
+        let library = shelf.root.join("intro-prints.json");
+        assert!(std::fs::metadata(&library).unwrap().len() < 100 * 1024);
+        learned::forget_rejected(&library, &lone, learned.matched.as_deref()).unwrap();
+        assert_eq!(shelf.analyze(&lone).intro, None);
+    }
+
+    #[test]
+    fn an_intro_ignored_by_an_older_analysis_stays_ignored_and_unlearned() {
+        let mut shelf = Shelf::new("learned-ignored");
+        let first = shelf.add("season/Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        shelf.add("season/Show.S01E02.mkv", &with_theme(3, 7, 61.3));
+        let own = stamp(Path::new(&first)).unwrap();
+        edit_store(&shelf.root.join("markers.json"), |entries| {
+            let older = Markers {
+                version: VERSION - 1,
+                size: own.size,
+                modified: own.modified,
+                intro_dismissed: true,
+                ..Markers::default()
+            };
+            entries.insert(first.clone(), older);
+        })
+        .unwrap();
+
+        assert!(shelf.analyze(&first).intro_dismissed);
+        assert!(!shelf.root.join("intro-prints.json").exists());
+    }
+
+    #[test]
+    fn learned_intros_keep_saved_sources_and_stay_small() {
+        let shelf = Shelf::new("learned-cap");
+        let library = shelf.root.join("intro-prints.json");
+        let head = print_of(&noise(21, 200.0));
+        let show = learned::show_of(Path::new("Show.S01E01.mkv")).unwrap();
+        let range = IntroRange {
+            start: 0.0,
+            end: 180.0,
+        };
+        for (name, origin) in [
+            ("saved", Origin::Saved),
+            ("first", Origin::Detected),
+            ("second", Origin::Detected),
+            ("third", Origin::Detected),
+        ] {
+            let source = Stamp {
+                path: name.into(),
+                ..Stamp::default()
+            };
+            learned::remember(&library, &show, origin, source, range, &head).unwrap();
+        }
+        let kept: Vec<String> = learned::known(&library, &show)
+            .into_iter()
+            .map(|print| print.source.path)
+            .collect();
+        assert_eq!(kept, ["saved", "third"]);
+        assert!(std::fs::metadata(&library).unwrap().len() < 100 * 1024);
+    }
+
     #[test]
     #[ignore]
     fn real_episode_markers() {
@@ -1007,7 +1260,9 @@ mod tests {
             .iter()
             .filter_map(|partner| stamp(partner))
             .collect();
-        let result = analyze(&mpv, &media, &stamps, &mut Prints::default(), &|| false);
+        let result = analyze(&mpv, &media, &stamps, &[], &mut Prints::default(), &|| {
+            false
+        });
         println!("{:?} in {:?}", result, started.elapsed());
     }
 }

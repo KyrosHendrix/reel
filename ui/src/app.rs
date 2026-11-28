@@ -14,8 +14,8 @@ use reel_model::{
 };
 use reel_ui::{
     accept_revision, active_skip_with_markers, clock, display_title, file_name,
-    intro_from_current_chapter, pasted_path, record_progress, repeat_label, replaces_preview,
-    shortcut, Markers, PointerWake, Shortcut, SkipTarget,
+    intro_from_current_chapter, no_intro_note, pasted_path, record_progress, repeat_label,
+    replaces_preview, shortcut, Markers, PointerWake, Shortcut, SkipTarget,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1425,6 +1425,9 @@ impl App {
         html! {
             <>
                 <h3>{heading}</h3>
+                if let Some(note) = no_intro_note(&self.view) {
+                    <p id="intro-note" role="status">{note}</p>
+                }
                 if let Some(range) = chapter {
                     <button role="menuitem" onclick={save(range)}>
                         {format!("Use current chapter ({}–{})", clock(range.start), clock(range.end))}

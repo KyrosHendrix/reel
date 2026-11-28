@@ -135,6 +135,7 @@ input[type=range]:disabled { cursor: default; opacity: .4; }
 .menu { border-radius: 12px; padding: 4px; }
 #menu, #appearance { position: absolute; bottom: var(--panel-bottom); right: var(--controls-inset); max-height: calc(100vh - var(--panel-bottom) - 12px); overflow-y: auto; z-index: 30; }
 #menu { min-width: 180px; max-width: min(320px,calc(100vw - 32px)); }
+#intro-note { width: min-content; min-width: 100%; margin: 0; padding: 0 10px 6px 24px; font-size: 12px; line-height: 1.4; color: #d4d4d8; }
 #app:not([data-fullscreen=true]) #menu { max-height: calc(100vh - var(--panel-bottom) - 38px); }
 .menu > button { display: flex; width: 100%; justify-content: flex-start; padding-left: 24px; position: relative; }
 .adjustment-row { display: flex; align-items: center; gap: 4px; padding: 3px 6px; white-space: nowrap; }

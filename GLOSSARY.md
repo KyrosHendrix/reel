@@ -77,11 +77,15 @@ The intro start and end a person sets for one piece of **Media**. It overrides b
 _Avoid_: Intro timing, custom intro, manual marker
 
 **Detected Intro**:
-An intro Reel infers from audio shared with a **Comparison Episode**. It applies only where there is no **Saved Intro** and no labelled intro.
+An intro Reel infers from audio shared with a **Comparison Episode** or, where that finds none, with a **Learned Intro**. It applies only where there is no **Saved Intro** and no labelled intro.
 _Avoid_: Auto intro
 
+**Learned Intro**:
+The audio fingerprint of one intro that Reel keeps for a series and season, taken from a **Saved Intro** or from a **Detected Intro** found with a **Comparison Episode**, so that it can find the same intro in another **Episode** that has no usable Comparison Episode.
+_Avoid_: Template, intro database, signature
+
 **Ignored Intro**:
-A **Detected Intro** that a person has rejected for one piece of **Media**. It stays rejected while that file is unchanged.
+A **Detected Intro** that a person has rejected for one piece of **Media**. It stays rejected while that file is unchanged. Rejecting it also discards a **Learned Intro** that came from a Detected Intro and produced it, or that was taken from that Media.
 _Avoid_: Cleared intro, deleted intro
 
 **Detected Credits**:

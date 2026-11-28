@@ -64,7 +64,7 @@ pub fn active_skip_with_markers(
         })
 }
 
-fn has_labeled_intro(state: &PlayerState) -> bool {
+pub(crate) fn has_labeled_intro(state: &PlayerState) -> bool {
     state.chapter_list.iter().any(|chapter| {
         segment_at(state, chapter.time).is_some_and(|(kind, _)| kind == SegmentKind::Intro)
     })

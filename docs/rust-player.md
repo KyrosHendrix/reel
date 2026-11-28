@@ -18,7 +18,7 @@ The worker coalesces consecutive seek previews without crossing exact seek commi
 
 ## State and persistence
 
-The native worker owns volume, remaining-time preference, subtitle appearance, the saved queue, playlists, and saved intros. A separate analyzer thread detects intros and credits, caches them in `markers.json`, and sends the results to the worker's mailbox; the worker records ignored intros in the same file under a file lock. The interface owns only temporary drafts, the open menu, queue visibility, and window-interaction state.
+The native worker owns volume, remaining-time preference, subtitle appearance, the saved queue, playlists, and saved intros. A separate analyzer thread detects intros and credits, caches them in `markers.json`, keeps the learned intros in `intro-prints.json`, and sends the results to the worker's mailbox; the worker records ignored intros in `markers.json` and discards the rejected learned intro, both under a file lock. After a saved intro changes or a detected intro is ignored, the worker asks the analyzer to look at the current file again. A snapshot carries either a detected intro or the reason there is none. The interface owns only temporary drafts, the open menu, queue visibility, and window-interaction state.
 
 Preferences keep the existing configuration path and JSON shape. The first snapshot can import old webview preferences once; existing native preferences win afterward. Tests isolate both native configuration and the webview profile.
 
