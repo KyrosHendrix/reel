@@ -161,6 +161,79 @@ fn detected_markers_reach_the_view_and_can_be_ignored() {
 }
 
 #[test]
+fn the_view_says_why_there_is_no_intro_and_saving_one_asks_for_analysis() {
+    let mut p = player();
+    let media = "Show.S01E01.mkv";
+    p.state.idle_active = false;
+    p.state.path = Some(media.into());
+    set_position(&mut p, 120.0, 3000.0);
+    assert_eq!(p.view().no_intro, Some(NoIntroReason::Checking));
+    p.set_markers(
+        media.into(),
+        Markers {
+            no_intro: Some(NoIntroReason::NothingToCompare),
+            ..Markers::default()
+        },
+    );
+    assert_eq!(p.view().no_intro, Some(NoIntroReason::NothingToCompare));
+    p.dispatch(Action::SaveIntro {
+        path: media.into(),
+        range: IntroRange {
+            start: 100.0,
+            end: 191.0,
+        },
+    })
+    .unwrap();
+    assert!(std::mem::take(&mut p.intro_changed));
+    p.dispatch(Action::ClearIntro { path: media.into() })
+        .unwrap();
+    assert!(p.intro_changed);
+}
+
+#[test]
+fn ignoring_a_learned_match_forgets_the_detected_source_only() {
+    let mut p = player();
+    let media = "Show.S01E05.mkv";
+    let library = p.preferences_path.with_file_name("intro-prints.json");
+    let print = |path: &str, origin: &str| {
+        json!({
+            "season": 1,
+            "source": { "path": path, "size": 1, "modified": 1 },
+            "origin": origin,
+            "range": { "start": 1.0, "end": 41.0 },
+            "version": 1,
+            "frames": "0000000f"
+        })
+    };
+    write_json(
+        &library,
+        &json!({ "show": [print("detected.mkv", "Detected"), print("saved.mkv", "Saved")] }),
+    )
+    .unwrap();
+    p.state.idle_active = false;
+    p.state.path = Some(media.into());
+    set_position(&mut p, 20.0, 3000.0);
+    p.set_markers(
+        media.into(),
+        Markers {
+            intro: Some(IntroRange {
+                start: 1.0,
+                end: 41.0,
+            }),
+            matched: Some("detected.mkv".into()),
+            ..Markers::default()
+        },
+    );
+    p.dispatch(Action::ClearIntro { path: media.into() })
+        .unwrap();
+    assert_eq!(p.view().detected_intro, None);
+    assert_eq!(p.view().no_intro, Some(NoIntroReason::Ignored));
+    let left: Value = read_json_or_default(&library).unwrap();
+    assert_eq!(left["show"].as_array().unwrap().len(), 1);
+    assert_eq!(left["show"][0]["source"]["path"], "saved.mkv");
+}
+
+#[test]
 fn opening_one_episode_queues_the_later_episodes() {
     let dir = std::env::temp_dir().join(format!("reel-autoqueue-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

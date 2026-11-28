@@ -338,7 +338,8 @@ fn run_player(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if player.state.path != analyzed_path {
+        let intro_changed = std::mem::take(&mut player.intro_changed);
+        if intro_changed || player.state.path != analyzed_path {
             analyzed_path = player.state.path.clone();
             if let Some(media) = &analyzed_path {
                 let _ = analyzer.send(media.clone());

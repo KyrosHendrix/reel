@@ -44,13 +44,15 @@
 - Call `persist_resume_before_switch` before a command that switches or replaces the current file, and abort the switch if it fails. Otherwise the person loses their Resume Position. `shutdown` applies the same `should_resume` rule itself.
 - Resolve queue actions by entry ID against mpv's live playlist, as `queue_entry` and `move_queue` do. Positions held by the interface can be stale.
 - Report queue changes to `QueueStore`. Call `mark_edited` after a person's edit and `observe_change` for playback movement. Wrap a replacement in `begin_replacement` and `track_replacement`. These keep Unavailable Media in the Saved Queue until a replacement loads.
-- Save through `write_json`, which replaces the file atomically. For `playlists.json`, `intro-ranges.json`, and `markers.json`, take `lock_for_update` and re-read inside the lock, because several Reel windows can write them. `edit_store` does both.
+- Save through `write_json`, which replaces the file atomically. For `playlists.json`, `intro-ranges.json`, `markers.json`, and `intro-prints.json`, take `lock_for_update` and re-read inside the lock, because several Reel windows can write them. `edit_store` does both for `markers.json`.
 - Keep saved JSON readable by the new version: give new fields a default and do not rename existing ones. A `preferences.json` or `queue.json` that fails to parse loads as empty, and a later save overwrites it.
 - Set `REEL_CONFIG_DIR` and `WEBVIEW2_USER_DATA_FOLDER` to temporary directories when you launch Reel for testing. Without them it reads and writes the person's real data.
 
 ## Intro and credits detection
 
 - Increment `VERSION` in `src-tauri/src/player/markers.rs` when a change alters analysis results. Otherwise cached results keep being used.
+- Increment `PRINT_VERSION` in `src-tauri/src/player/markers/learned.rs` when a change alters the audio fingerprint. Old Learned Intros are then ignored. Those from Saved Intros are rebuilt while their files exist.
+- Only the analyzer thread decodes audio and adds Learned Intros. Read `docs/adr/0003-learn-intros-per-series.md` before adding another intro source.
 - Preserve `intro_dismissed` when re-analyzing an unchanged file, and cache only complete analyses.
 - Opening a file and restoring a one-entry queue both use `later_episodes`. Check both when you change episode parsing.
 

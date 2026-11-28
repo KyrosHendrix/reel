@@ -2,13 +2,40 @@ mod skip;
 mod title;
 
 use percent_encoding::percent_decode_str;
-use reel_model::{Action, PlaybackProgress, TrackType, View};
+use reel_model::{Action, NoIntroReason, PlaybackProgress, TrackType, View};
 use serde_json::Value;
 
 pub use skip::{
     active_skip_with_markers, intro_from_current_chapter, Markers, SkipPrompt, SkipTarget,
 };
 pub use title::display_title;
+
+pub fn no_intro_note(view: &View) -> Option<&'static str> {
+    if view.intro_range.is_some()
+        || view.detected_intro.is_some()
+        || skip::has_labeled_intro(&view.state)
+    {
+        return None;
+    }
+    Some(match view.no_intro? {
+        NoIntroReason::Checking => "Still checking this file for an intro.",
+        NoIntroReason::NotLocal => "Reel only looks for intros in files on this computer.",
+        NoIntroReason::Unreadable => "Reel could not read this file's audio, so it found no intro.",
+        NoIntroReason::NotEpisode => {
+            "Reel only looks for intros in episodes. This file name does not give a series and an episode number."
+        }
+        NoIntroReason::NothingToCompare => {
+            "No intro found. There is no other episode of this season in this folder, and Reel has not learned this series' intro. If you mark it, Reel can look for it in other episodes."
+        }
+        NoIntroReason::NoSharedAudio => {
+            "No intro found. This opening does not share enough audio with the episodes in this folder or with an intro Reel has learned."
+        }
+        NoIntroReason::NotLearned => {
+            "No intro found. This opening does not match the intro Reel learned for this series."
+        }
+        NoIntroReason::Ignored => "You ignored the detected intro for this file.",
+    })
+}
 
 pub fn clock(seconds: f64) -> String {
     let time = if seconds.is_finite() {
@@ -183,6 +210,37 @@ pub fn repeat_label(file: &Value, playlist: &Value) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_missing_intro_note_yields_to_every_intro_source() {
+        let mut view = View {
+            no_intro: Some(NoIntroReason::NothingToCompare),
+            ..View::default()
+        };
+        assert!(no_intro_note(&view).is_some_and(|note| note.starts_with("No intro found")));
+        let range = reel_model::IntroRange {
+            start: 10.0,
+            end: 80.0,
+        };
+        view.intro_range = Some(range);
+        assert_eq!(no_intro_note(&view), None);
+        view.intro_range = None;
+        view.detected_intro = Some(range);
+        assert_eq!(no_intro_note(&view), None);
+        view.detected_intro = None;
+        view.state.duration = 3000.0;
+        view.state.chapter_list = vec![
+            reel_model::Chapter {
+                time: 10.0,
+                title: Some("Intro".into()),
+            },
+            reel_model::Chapter {
+                time: 80.0,
+                title: None,
+            },
+        ];
+        assert_eq!(no_intro_note(&view), None);
+    }
+
     use super::*;
     use serde_json::json;
 

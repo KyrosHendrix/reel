@@ -1,4 +1,4 @@
-use markers::{edit_store, later_episodes, Markers};
+use markers::{edit_store, later_episodes, learned::forget_rejected, Markers};
 use queue::{lock_for_update, read_json_or_default, write_json, QueueStore};
 pub use reel_model::*;
 use serde_json::{json, Value};
@@ -50,6 +50,7 @@ pub struct Player<T> {
     queue: QueueStore,
     migrated: bool,
     pub dirty: bool,
+    pub intro_changed: bool,
 }
 
 pub fn should_resume(position: Option<f64>, duration: Option<f64>) -> bool {
@@ -94,6 +95,7 @@ impl<T: Transport> Player<T> {
             queue,
             migrated,
             dirty: false,
+            intro_changed: false,
         }
     }
 
@@ -119,6 +121,18 @@ impl<T: Transport> Player<T> {
                 .current_markers()
                 .and_then(|markers| markers.credits)
                 .filter(|start| *start > 0.0 && *start < self.state.duration),
+            no_intro: self.no_intro_reason(),
+        }
+    }
+
+    fn no_intro_reason(&self) -> Option<NoIntroReason> {
+        if self.state.idle_active || self.state.path.is_none() {
+            return None;
+        }
+        match self.current_markers() {
+            None => Some(NoIntroReason::Checking),
+            Some(markers) if markers.intro_dismissed => Some(NoIntroReason::Ignored),
+            Some(markers) => markers.no_intro.filter(|_| markers.intro.is_none()),
         }
     }
 
@@ -144,6 +158,11 @@ impl<T: Transport> Player<T> {
         else {
             return Err("The current video changed".into());
         };
+        forget_rejected(
+            &self.preferences_path.with_file_name("intro-prints.json"),
+            known,
+            markers.matched.as_deref(),
+        )?;
         edit_store(
             &self.preferences_path.with_file_name("markers.json"),
             |entries| {
@@ -161,6 +180,7 @@ impl<T: Transport> Player<T> {
             },
         )?;
         markers.intro_dismissed = true;
+        self.intro_changed = true;
         Ok(())
     }
 
@@ -260,6 +280,7 @@ impl<T: Transport> Player<T> {
         }
         write_json(&path, &ranges)?;
         self.intro_ranges = ranges;
+        self.intro_changed = true;
         Ok(())
     }
 
