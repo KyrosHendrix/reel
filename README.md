@@ -65,6 +65,8 @@ The optional `scripts/benchmark-startup.ts` compares two saved executables. Its 
 
 ## Code and data
 
+The [glossary](GLOSSARY.md) defines the project's domain terms. [Decision records](docs/adr) explain the choices behind the [Rust interface in a webview](docs/adr/0001-rust-interface-in-transparent-webview.md) and the [single player worker](docs/adr/0002-single-player-worker.md).
+
 - `crates/reel-model` defines the shared Rust actions, snapshots, and preferences.
 - `src-tauri/src/main.rs` owns the window, mpv process, command mailbox, and Tauri commands.
 - `src-tauri/src/player.rs` owns playback policy, queue operations, resume rules, and preference persistence.
@@ -74,6 +76,6 @@ The optional `scripts/benchmark-startup.ts` compares two saved executables. Its 
 
 Press `?` in Reel to see the keyboard shortcuts.
 
-Reel stores preferences in `%APPDATA%\app.reel.player\preferences.json`. mpv configuration and resume positions remain in `%APPDATA%\app.reel.player\mpv`. Put `mpv.conf` in that directory to change rendering options. Existing native preferences take precedence over the one-time import of older webview preferences.
+Reel stores preferences in `%APPDATA%\app.reel.player\preferences.json`. mpv configuration and resume positions remain in `%APPDATA%\app.reel.player\mpv`. Put `mpv.conf` in that directory to change rendering options. Existing native preferences take precedence over the one-time import of older webview preferences. Beside the preferences, `queue.json` holds the saved queue, `playlists.json` the named playlists, `intro-ranges.json` the saved intros, and `markers.json` detected intros and credits, including ignored intros.
 
 Native tests use `REEL_CONFIG_DIR` and a separate WebView2 profile to avoid changing your application data. The [interface migration record](docs/rust-ui-migration.md) describes the design and verification limits.
