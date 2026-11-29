@@ -1157,8 +1157,11 @@ if (verifyPlayerFeatures) {
   await ui.evaluate('document.activeElement?.blur()');
   await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:100,y:200}});
   await ui.mpv("set_property", "pause", false);
-  await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "hidden"'), "playback chrome auto-hide");
-  assert.equal(await ui.evaluate('getComputedStyle(document.querySelector("#playback-title")).visibility'), "hidden");
+  await until(() => ui.evaluate(`(() => {
+    const title = document.querySelector("#playback-title");
+    return document.querySelector("#app").dataset.chrome === "hidden"
+      && title !== null && getComputedStyle(title).visibility === "hidden";
+  })()`), "playback chrome auto-hide and title visibility");
   await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:120,y:220}});
   await until(() => ui.evaluate('document.querySelector("#app").dataset.chrome === "shown"'), "pointer wakes chrome");
   results.push({ check: "controls fit the minimum window and auto-hide wakes on pointer movement", status: "PASS" });
