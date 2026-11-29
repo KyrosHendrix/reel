@@ -500,13 +500,22 @@ async fn player_snapshot(
 }
 
 fn main() {
+    let quiet = std::env::args().skip(1).any(|arg| arg == "--quiet");
+    let mut context = tauri::generate_context!();
+    if quiet {
+        for window in &mut context.config_mut().app.windows {
+            window.visible = false;
+            window.focus = false;
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             match Engine::start(app) {
                 Ok(engine) => {
                     app.manage(engine);
                 }
+                Err(error) if quiet => return Err(error.into()),
                 Err(error) => {
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.hide();
@@ -531,7 +540,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![player_action, player_snapshot])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Reel");
 }
 

@@ -35,7 +35,7 @@ try {
     $env:REEL_CONFIG_DIR = Join-Path $profilePath 'native'
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profilePath 'webview'
     try {
-        $appProcess = Start-Process -FilePath $resolvedExecutable -ArgumentList ('"' + $mediaPath + '"') -PassThru -WindowStyle Hidden
+        $appProcess = Start-Process -FilePath $resolvedExecutable -ArgumentList '--quiet', ('"' + $mediaPath + '"') -PassThru -WindowStyle Hidden
     } finally {
         $env:REEL_CONFIG_DIR = $previousConfig
         $env:WEBVIEW2_USER_DATA_FOLDER = $previousWebview
@@ -67,7 +67,17 @@ try {
     } while ([DateTime]::UtcNow -lt $deadline)
     if ($openedPath -ne $mediaPath) { throw "The bundled frontend did not open the command-line media file. mpv path: $openedPath" }
     if ($null -eq $duration -or [Math]::Abs($duration - 2) -gt 0.1) { throw "Unexpected media duration: $duration" }
+    Add-Type -Namespace ReelSmoke -Name Window -MemberDefinition @'
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern bool IsWindow(System.IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(System.IntPtr hwnd);
+'@
+    $hwnd = [IntPtr][long](Read-MpvProperty 'options/wid')
+    if (-not [ReelSmoke.Window]::IsWindow($hwnd)) { throw 'mpv did not receive a valid Reel window handle' }
+    if ([ReelSmoke.Window]::IsWindowVisible($hwnd)) { throw 'Reel showed its main window in quiet mode' }
     Write-Output 'PASS: Rust startup -> mpv loadfile; duration = 2 seconds'
+    Write-Output 'PASS: startup in quiet mode keeps the window hidden'
 
     $engines = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($appProcess.Id) AND Name = 'mpv.exe'" |
         ForEach-Object { Get-Process -Id $_.ProcessId })
