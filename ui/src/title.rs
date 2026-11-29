@@ -6,25 +6,164 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 ];
 
 const TECH_TOKENS: &[&str] = &[
-    "2160p", "1440p", "1080p", "1080i", "720p", "576p", "480p", "360p", "4k", "8k", "uhd",
-    "webrip", "web-dl", "webdl", "bluray", "blu-ray", "bdrip", "brrip", "hdrip", "hdtv", "pdtv",
-    "dvdrip", "dvdscr", "hdcam", "camrip", "telesync", "remux", "satrip", "tvrip", "vhsrip",
-    "vodrip", "x264", "x265", "x.264", "x.265", "h264", "h265", "h.264", "h.265", "hevc", "avc",
-    "av1", "xvid", "divx", "vp9", "mpeg2", "mpeg4", "vc-1", "10bit", "10-bit", "8bit", "8-bit",
-    "12bit", "12-bit", "hdr", "hdr10", "hdr10+", "hdr10plus", "dovi", "dolbyvision", "sdr", "hlg",
-    "ddp", "ddp5.1", "ddp5", "ddp2.0", "ddp2", "ddp7.1", "dd5.1", "dd2.0", "dd+", "eac3", "ac3",
-    "aac", "aac2.0", "aac5.1", "dts", "dts-hd", "dtshd", "dts-x", "dtsx", "truehd", "atmos",
-    "flac", "lpcm", "mp3", "opus", "vorbis", "5.1", "7.1", "5.1ch", "7.1ch", "2.0ch", "6ch",
-    "2ch", "dual-audio", "multi-audio", "subbed", "dubbed", "eng-subs", "engsub", "multisub",
-    "repack", "repack2", "proper", "rerip", "readnfo", "dirfix", "nfofix", "subfix", "syncfix",
-    "yify", "yts", "rarbg", "ettv", "eztv",
+    "2160p",
+    "1440p",
+    "1080p",
+    "1080i",
+    "720p",
+    "576p",
+    "480p",
+    "360p",
+    "4k",
+    "8k",
+    "uhd",
+    "webrip",
+    "web-dl",
+    "webdl",
+    "bluray",
+    "blu-ray",
+    "bdrip",
+    "brrip",
+    "hdrip",
+    "hdtv",
+    "pdtv",
+    "dvdrip",
+    "dvdscr",
+    "hdcam",
+    "camrip",
+    "telesync",
+    "remux",
+    "satrip",
+    "tvrip",
+    "vhsrip",
+    "vodrip",
+    "x264",
+    "x265",
+    "x.264",
+    "x.265",
+    "h264",
+    "h265",
+    "h.264",
+    "h.265",
+    "hevc",
+    "avc",
+    "av1",
+    "xvid",
+    "divx",
+    "vp9",
+    "mpeg2",
+    "mpeg4",
+    "vc-1",
+    "10bit",
+    "10-bit",
+    "8bit",
+    "8-bit",
+    "12bit",
+    "12-bit",
+    "hdr",
+    "hdr10",
+    "hdr10+",
+    "hdr10plus",
+    "dovi",
+    "dolbyvision",
+    "sdr",
+    "hlg",
+    "ddp",
+    "ddp5.1",
+    "ddp5",
+    "ddp2.0",
+    "ddp2",
+    "ddp7.1",
+    "dd5.1",
+    "dd2.0",
+    "dd+",
+    "eac3",
+    "ac3",
+    "aac",
+    "aac2.0",
+    "aac5.1",
+    "dts",
+    "dts-hd",
+    "dtshd",
+    "dts-x",
+    "dtsx",
+    "truehd",
+    "atmos",
+    "flac",
+    "lpcm",
+    "mp3",
+    "opus",
+    "vorbis",
+    "5.1",
+    "7.1",
+    "5.1ch",
+    "7.1ch",
+    "2.0ch",
+    "6ch",
+    "2ch",
+    "dual-audio",
+    "multi-audio",
+    "subbed",
+    "dubbed",
+    "eng-subs",
+    "engsub",
+    "multisub",
+    "repack",
+    "repack2",
+    "proper",
+    "rerip",
+    "readnfo",
+    "dirfix",
+    "nfofix",
+    "subfix",
+    "syncfix",
+    "yify",
+    "yts",
+    "rarbg",
+    "ettv",
+    "eztv",
 ];
 
 const CONTEXT_RELEASE_TOKENS: &[&str] = &[
-    "web", "amzn", "nf", "dsnp", "hmax", "atvp", "hulu", "max", "pcok", "pmtp", "stan", "cr",
-    "hidive", "imax", "dv", "dual", "multi", "audio", "internal", "hybrid", "extended", "unrated",
-    "uncut", "remastered", "theatrical", "complete", "uncensored", "special", "edition", "dl",
-    "dd", "hd", "ma", "es", "ch", "bit", "subs", "sub", "dub",
+    "web",
+    "amzn",
+    "nf",
+    "dsnp",
+    "hmax",
+    "atvp",
+    "hulu",
+    "max",
+    "pcok",
+    "pmtp",
+    "stan",
+    "cr",
+    "hidive",
+    "imax",
+    "dv",
+    "dual",
+    "multi",
+    "audio",
+    "internal",
+    "hybrid",
+    "extended",
+    "unrated",
+    "uncut",
+    "remastered",
+    "theatrical",
+    "complete",
+    "uncensored",
+    "special",
+    "edition",
+    "dl",
+    "dd",
+    "hd",
+    "ma",
+    "es",
+    "ch",
+    "bit",
+    "subs",
+    "sub",
+    "dub",
 ];
 
 pub fn display_title(raw: &str) -> String {
@@ -177,7 +316,9 @@ fn strip_trailing_release_group(tokens: &mut Vec<&str>, dot_separated: bool) {
     };
     if let Some((head, tail)) = last.rsplit_once('-') {
         if !head.is_empty() && !tail.is_empty() {
-            let after_year_or_ep = (tokens.len() >= 2 && is_year(head) && tail.bytes().any(|b| b.is_ascii_alphabetic()))
+            let after_year_or_ep = (tokens.len() >= 2
+                && is_year(head)
+                && tail.bytes().any(|b| b.is_ascii_alphabetic()))
                 || (parse_season_episode_token(head).is_some() && looks_like_release_group(tail));
             let after_dot_title =
                 dot_separated && tokens.len() >= 2 && looks_like_release_group(tail);
@@ -517,9 +658,7 @@ mod tests {
             "Dexter Resurrection · S02E02 · Fallen"
         );
         assert_eq!(
-            display_title(
-                "Breaking.Bad.S05E14.Ozymandias.2160p.WEB-DL.DDP5.1.H.265-FLUX.mkv"
-            ),
+            display_title("Breaking.Bad.S05E14.Ozymandias.2160p.WEB-DL.DDP5.1.H.265-FLUX.mkv"),
             "Breaking Bad · S05E14 · Ozymandias"
         );
         assert_eq!(
@@ -551,9 +690,7 @@ mod tests {
     #[test]
     fn standardizes_movies_and_preserves_year_titles() {
         assert_eq!(
-            display_title(
-                "Inception.2010.2160p.UHD.BluRay.REMUX.HDR.HEVC.DTS-HD.MA.5.1-FGT.mkv"
-            ),
+            display_title("Inception.2010.2160p.UHD.BluRay.REMUX.HDR.HEVC.DTS-HD.MA.5.1-FGT.mkv"),
             "Inception (2010)"
         );
         assert_eq!(
@@ -627,10 +764,7 @@ mod tests {
             display_title("Inception.2010-SPARKS.mkv"),
             "Inception (2010)"
         );
-        assert_eq!(
-            display_title("Movie.Title-SPARKS.mkv"),
-            "Movie Title"
-        );
+        assert_eq!(display_title("Movie.Title-SPARKS.mkv"), "Movie Title");
         assert_eq!(
             display_title("Spider-Man.Across.the.Spider-Verse.mkv"),
             "Spider-Man Across the Spider-Verse"
