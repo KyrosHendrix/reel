@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "reel"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "reel-model",
  "serde",
@@ -2478,6 +2478,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

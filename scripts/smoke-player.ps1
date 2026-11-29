@@ -68,6 +68,18 @@ try {
     if ($openedPath -ne $mediaPath) { throw "The bundled frontend did not open the command-line media file. mpv path: $openedPath" }
     if ($null -eq $duration -or [Math]::Abs($duration - 2) -gt 0.1) { throw "Unexpected media duration: $duration" }
     Write-Output 'PASS: Rust startup -> mpv loadfile; duration = 2 seconds'
+
+    $engines = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($appProcess.Id) AND Name = 'mpv.exe'" |
+        ForEach-Object { Get-Process -Id $_.ProcessId })
+    if ($engines.Count -eq 0) { throw 'Reel did not start mpv as its child' }
+    Stop-Process -Id $appProcess.Id -Force
+    foreach ($engine in $engines) {
+        if (-not $engine.WaitForExit(5000)) {
+            Stop-Process -Id $engine.Id -Force
+            throw "mpv $($engine.Id) outlived a force-killed Reel"
+        }
+    }
+    Write-Output 'PASS: force-killing Reel also ends mpv'
 } finally {
     if ($writer) { $writer.Dispose() }
     if ($reader) { $reader.Dispose() }

@@ -326,6 +326,16 @@ impl<T: Transport> Player<T> {
             .is_none_or(|index| index == 0)
     }
 
+    fn on_last_queue_entry(&mut self) -> Result<bool, String> {
+        let playlist = self
+            .transport
+            .request(json!(["get_property", "playlist"]))?;
+        Ok(playlist
+            .as_array()
+            .and_then(|entries| entries.last())
+            .is_some_and(|entry| entry["current"] == true))
+    }
+
     fn queue_entry(&mut self, id: i64) -> Result<Option<(usize, bool)>, String> {
         let playlist = self
             .transport
@@ -499,7 +509,7 @@ impl<T: Transport> Player<T> {
                     notice = Some(format!("{value}×"));
                 }
             }
-            Action::Previous => {
+            Action::Previous if !self.state.idle_active => {
                 let restart = self.state.time_pos > 3.0
                     || self.state.playlist.len() < 2
                     || (self.on_first_queue_entry() && !repeats(&self.state.loop_playlist));
@@ -511,10 +521,12 @@ impl<T: Transport> Player<T> {
                     self.queue.observe_change();
                 }
             }
-            Action::Next => {
-                self.persist_resume_before_switch()?;
-                self.transport.request(json!(["playlist-next"]))?;
-                self.queue.observe_change();
+            Action::Next if !self.state.idle_active => {
+                if repeats(&self.state.loop_playlist) || !self.on_last_queue_entry()? {
+                    self.persist_resume_before_switch()?;
+                    self.transport.request(json!(["playlist-next"]))?;
+                    self.queue.observe_change();
+                }
             }
             Action::CycleRepeat => {
                 let all = repeats(&self.state.loop_playlist);
@@ -588,7 +600,7 @@ impl<T: Transport> Player<T> {
             Action::ExportPlaylist { .. } => {
                 return Err("Playlist export requires the native save dialog".into())
             }
-            Action::FrameStep { backwards } => {
+            Action::FrameStep { backwards } if !self.state.idle_active => {
                 self.transport.request(json!([if backwards {
                     "frame-back-step"
                 } else {
