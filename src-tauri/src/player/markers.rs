@@ -23,7 +23,7 @@ const SIMILAR_BITS: u32 = 10;
 const SMOOTHING: usize = 15;
 const MIN_DENSITY: usize = 12;
 const MAX_GAP: usize = 31;
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const CREDITS_END_SLACK: f64 = 45.0;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(90);
 const RECENT_PRINTS: usize = 8;
@@ -349,6 +349,7 @@ fn decode(
         command.creation_flags(0x0800_0000 | 0x0000_4000);
     }
     let mut child = command.spawn().map_err(|error| error.to_string())?;
+    crate::job::kill_with_reel(&child);
     let output = read_all(child.stdout.take());
     let errors = read_all(child.stderr.take());
     let deadline = Instant::now() + DECODE_TIMEOUT;
@@ -1248,6 +1249,124 @@ mod tests {
             .collect();
         assert_eq!(kept, ["saved", "third"]);
         assert!(std::fs::metadata(&library).unwrap().len() < 100 * 1024);
+    }
+
+    fn retained(shelf: &Shelf) -> Vec<String> {
+        let show = learned::show_of(Path::new("Show.S01E01.mkv")).unwrap();
+        learned::known(&shelf.root.join("intro-prints.json"), &show)
+            .into_iter()
+            .map(|print| print.source.path)
+            .collect()
+    }
+
+    #[test]
+    fn more_saved_intros_than_the_cap_keep_one_stable_selection() {
+        let mut shelf = Shelf::new("learned-stable");
+        let first = shelf.add("a/Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        let second = shelf.add("b/Show.S01E02.mkv", &with_theme(3, 300, 25.0));
+        let third = shelf.add("c/Show.S01E03.mkv", &with_theme(5, 900, 25.0));
+        let lone = shelf.add("d/Show.S01E04.mkv", &with_theme(11, 900, 45.0));
+        let all = [
+            (first.as_str(), 25.0, 65.0),
+            (second.as_str(), 25.0, 65.0),
+            (third.as_str(), 25.0, 65.0),
+        ];
+        shelf.save_intros(&all);
+
+        for _ in 0..4 {
+            assert_intro(&shelf.analyze(&lone), 45.0);
+            assert_eq!(retained(&shelf), [second.clone(), third.clone()]);
+        }
+
+        shelf.save_intros(&[(&first, 25.0, 66.0), all[1], all[2]]);
+        for _ in 0..3 {
+            shelf.analyze(&lone);
+            assert_eq!(retained(&shelf), [third.clone(), first.clone()]);
+        }
+
+        shelf.save_intros(&[(&first, 25.0, 66.0), all[1]]);
+        for _ in 0..3 {
+            assert_eq!(shelf.analyze(&lone).intro, None);
+            assert_eq!(retained(&shelf), [first.clone(), second.clone()]);
+        }
+    }
+
+    #[test]
+    fn a_detected_intro_never_replaces_a_retired_saved_intro() {
+        let mut shelf = Shelf::new("learned-retired");
+        let first = shelf.add("a/Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        shelf.add("a/Show.S01E09.mkv", &with_theme(3, 7, 61.3));
+        let second = shelf.add("b/Show.S01E02.mkv", &with_theme(5, 300, 25.0));
+        let third = shelf.add("c/Show.S01E03.mkv", &with_theme(9, 900, 25.0));
+        shelf.save_intros(&[
+            (&first, 25.0, 65.0),
+            (&second, 25.0, 65.0),
+            (&third, 25.0, 65.0),
+        ]);
+
+        for _ in 0..3 {
+            assert_intro(&shelf.analyze(&first), 25.0);
+            assert_eq!(retained(&shelf), [second.clone(), third.clone()]);
+        }
+    }
+
+    #[test]
+    fn editing_an_active_saved_intro_keeps_the_other_active_intro() {
+        let mut shelf = Shelf::new("saved-edit-active");
+        let first = shelf.add("a/Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        let second = shelf.add("b/Show.S01E02.mkv", &with_theme(3, 300, 25.0));
+        let third = shelf.add("c/Show.S01E03.mkv", &with_theme(5, 900, 25.0));
+        let lone = shelf.add("d/Show.S01E04.mkv", &with_theme(11, 900, 45.0));
+
+        shelf.save_intros(&[
+            (&first, 25.0, 65.0),
+            (&second, 25.0, 65.0),
+            (&third, 25.0, 65.0),
+        ]);
+        assert_intro(&shelf.analyze(&lone), 45.0);
+        shelf.save_intros(&[
+            (&first, 25.0, 65.0),
+            (&second, 25.0, 66.0),
+            (&third, 25.0, 65.0),
+        ]);
+
+        let updated = shelf.analyze(&lone);
+        assert!(
+            updated.intro.is_some(),
+            "lost the untouched Learned Intro: {:?}",
+            updated.no_intro
+        );
+        assert_eq!(updated.matched.as_deref(), Some(third.as_str()));
+    }
+
+    #[test]
+    fn unavailable_retired_source_does_not_delay_a_learned_intro() {
+        let mut shelf = Shelf::new("saved-unavailable");
+        let first = shelf.add("a/Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        let second = shelf.add("b/Show.S01E02.mkv", &with_theme(3, 300, 25.0));
+        let third = shelf.add("c/Show.S01E03.mkv", &with_theme(5, 900, 25.0));
+        let fourth = shelf.add("d/Show.S01E04.mkv", &with_theme(9, 1700, 25.0));
+        let lone = shelf.add("e/Show.S01E05.mkv", &with_theme(11, 7, 45.0));
+        let all = [
+            first.as_str(),
+            second.as_str(),
+            third.as_str(),
+            fourth.as_str(),
+        ]
+        .map(|media| (media, 25.0, 65.0));
+
+        shelf.save_intros(&[all[0], all[1], all[2], all[3]]);
+        assert_eq!(shelf.analyze(&lone).intro, None);
+        std::fs::remove_file(&second).unwrap();
+        shelf.save_intros(&[all[0], all[1], all[3]]);
+
+        let updated = shelf.analyze(&lone);
+        assert!(
+            updated.intro.is_some(),
+            "failed to use the available Saved Intro: {:?}",
+            updated.no_intro
+        );
+        assert_eq!(updated.matched.as_deref(), Some(first.as_str()));
     }
 
     #[test]

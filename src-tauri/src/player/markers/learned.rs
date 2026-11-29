@@ -29,6 +29,10 @@ pub(super) struct LearnedIntro {
 }
 
 impl LearnedIntro {
+    fn retired(&self) -> bool {
+        self.frames.is_empty()
+    }
+
     pub(super) fn id(&self) -> String {
         format!(
             "{}|{:.3}|{:.3}",
@@ -47,18 +51,32 @@ fn learnable(range: IntroRange) -> bool {
     (MIN_SECONDS..=MAX_SECONDS).contains(&(range.end - range.start))
 }
 
-fn edit(store: &Path, change: impl FnOnce(&mut Library)) -> Result<(), String> {
+fn edit<T>(store: &Path, change: impl FnOnce(&mut Library) -> T) -> Result<T, String> {
     let _lock = lock_for_update(store)?;
     let mut library: Library = read_json_or_default(store)?;
-    change(&mut library);
-    write_json(store, &library)
+    let result = change(&mut library);
+    write_json(store, &library)?;
+    Ok(result)
 }
 
 pub(super) fn known(store: &Path, show: &Episode) -> Vec<LearnedIntro> {
+    let mut prints = entries(store, show);
+    prints.retain(|print| !print.retired());
+    prints
+}
+
+fn entries(store: &Path, show: &Episode) -> Vec<LearnedIntro> {
     let mut library: Library = read_json_or_default(store).unwrap_or_default();
     let mut prints = library.remove(&show.series).unwrap_or_default();
     prints.retain(|print| print.version == PRINT_VERSION);
     prints
+}
+
+fn saved_capacity(prints: &[LearnedIntro], season: u32) -> usize {
+    let active = prints.iter().filter(|print| {
+        print.season == season && print.origin == Origin::Saved && !print.retired()
+    });
+    PRINTS_PER_SEASON.saturating_sub(active.count())
 }
 
 fn encode(frames: &[Option<u32>]) -> String {
@@ -111,13 +129,13 @@ pub(super) fn remember(
     source: Stamp,
     range: IntroRange,
     head: &Print,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let frame_at = |time: f64| ((time - head.offset) / FRAME).round().max(0.0) as usize;
     let Some(frames) = head.frames.get(frame_at(range.start)..frame_at(range.end)) else {
-        return Ok(());
+        return Ok(false);
     };
     if !learnable(range) || frames.iter().all(Option::is_none) {
-        return Ok(());
+        return Ok(false);
     }
     let learned = LearnedIntro {
         season: show.season,
@@ -129,20 +147,37 @@ pub(super) fn remember(
     };
     edit(store, |library| {
         let prints = library.entry(show.series.clone()).or_default();
+        prints.retain(|print| print.version == PRINT_VERSION);
+        let saved_for_source = prints.iter().find(|print| {
+            print.origin == Origin::Saved && print.source.path == learned.source.path
+        });
+        if saved_for_source.is_some_and(|saved| {
+            learned.origin == Origin::Detected
+                || (saved.range == learned.range
+                    && (!saved.retired() || saved_capacity(prints, learned.season) == 0))
+        }) {
+            return false;
+        }
         prints.retain(|print| print.source.path != learned.source.path);
         let season = learned.season;
         prints.push(learned);
-        while prints.iter().filter(|print| print.season == season).count() > PRINTS_PER_SEASON {
+        let active = |print: &LearnedIntro| print.season == season && !print.retired();
+        while prints.iter().filter(|print| active(print)).count() > PRINTS_PER_SEASON {
             let oldest = |wanted: Option<Origin>| {
                 prints.iter().position(|print| {
-                    print.season == season && wanted.is_none_or(|origin| print.origin == origin)
+                    active(print) && wanted.is_none_or(|origin| print.origin == origin)
                 })
             };
             let Some(index) = oldest(Some(Origin::Detected)).or_else(|| oldest(None)) else {
                 break;
             };
-            prints.remove(index);
+            if prints[index].origin == Origin::Saved {
+                prints[index].frames.clear();
+            } else {
+                prints.remove(index);
+            }
         }
+        true
     })
 }
 
@@ -179,15 +214,28 @@ pub(super) fn follow_saved_intros(
     let current = |print: &LearnedIntro| {
         print.origin != Origin::Saved || ranges.get(&print.source.path) == Some(&print.range)
     };
-    let mut learned = known(store, show);
-    if !learned.iter().all(current) {
+    let mut learned = entries(store, show);
+    let before = learned.len();
+    learned.retain(current);
+    if learned.len() != before {
         let _ = edit(store, |library| {
-            if let Some(entries) = library.get_mut(&show.series) {
-                entries.retain(current);
+            if let Some(prints) = library.get_mut(&show.series) {
+                prints.retain(current);
             }
         });
-        learned.retain(current);
     }
+    let mut learn = |path: &Path, found: &Episode, range| {
+        if !learnable(range) || cancelled() {
+            return false;
+        }
+        let Some(source) = stamp(path) else {
+            return false;
+        };
+        let Ok(head) = prints.get(mpv, path, false, cancelled) else {
+            return false;
+        };
+        remember(store, found, Origin::Saved, source, range, &head).unwrap_or(false)
+    };
     for (media, range) in &ranges {
         let path = Path::new(media);
         let Some(found) = show_of(path).filter(|found| found.series == show.series) else {
@@ -196,14 +244,22 @@ pub(super) fn follow_saved_intros(
         let already = learned.iter().any(|print| {
             print.origin == Origin::Saved && print.source.path == *media && print.range == *range
         });
-        if already || !learnable(*range) || cancelled() {
+        if !already {
+            learn(path, &found, *range);
+        }
+    }
+    let learned = entries(store, show);
+    let mut room = BTreeMap::new();
+    for retired in learned.iter().rev().filter(|print| print.retired()) {
+        let free = room
+            .entry(retired.season)
+            .or_insert_with(|| saved_capacity(&learned, retired.season));
+        if *free == 0 || !current(retired) {
             continue;
         }
-        let Some(source) = stamp(path) else {
-            continue;
-        };
-        if let Ok(head) = prints.get(mpv, path, false, cancelled) {
-            let _ = remember(store, &found, Origin::Saved, source, *range, &head);
+        let path = Path::new(&retired.source.path);
+        if show_of(path).is_some_and(|found| learn(path, &found, retired.range)) {
+            *free -= 1;
         }
     }
 }

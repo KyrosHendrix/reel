@@ -27,6 +27,7 @@
 - Only the thread running `run_player` in `src-tauri/src/main.rs` touches `Player` and its command pipe. Other threads send `Work` into its mailbox.
 - Keep file dialogs and long work off that thread. Dialogs run in `spawn_blocking` inside `player_action`, and marker analysis has its own thread.
 - Keep the command and event pipes separate. Reads and writes on one pipe block each other.
+- Pass every mpv process Reel spawns to `job::kill_with_reel`, so mpv cannot outlive a Reel that was killed or crashed.
 - Increase `Player`'s revision for every change the interface must show. The interface drops snapshots whose revision is not newer.
 - `time-pos` and `demuxer-cache-time` changes go out as `player-progress`, which applies only on top of the matching full snapshot. Other changes need `player-state`.
 - Coalesce only consecutive previews. `coalesce_seek_previews` and `replaces_preview` must never cross an exact seek or an unrelated action.

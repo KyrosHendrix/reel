@@ -130,6 +130,34 @@ pub fn shortcut(key: &str, control: bool) -> Option<Shortcut> {
     })
 }
 
+const WHEEL_STEP_PIXELS: f64 = 100.0;
+const WHEEL_ROUNDING_PIXELS: f64 = 0.5;
+
+#[derive(Default)]
+pub struct WheelVolume {
+    pixels: f64,
+}
+
+impl WheelVolume {
+    pub fn scroll(&mut self, delta_y: f64) -> Option<Action> {
+        if self.pixels * delta_y < 0.0 {
+            self.pixels = 0.0;
+        }
+        self.pixels += delta_y;
+        let rounded = self.pixels + WHEEL_ROUNDING_PIXELS.copysign(self.pixels);
+        let steps = (rounded / WHEEL_STEP_PIXELS).trunc();
+        if steps == 0.0 {
+            return None;
+        }
+        self.pixels = (self.pixels.abs() - steps.abs() * WHEEL_STEP_PIXELS)
+            .max(0.0)
+            .copysign(self.pixels);
+        Some(Action::ChangeVolume {
+            delta: -5.0 * steps,
+        })
+    }
+}
+
 pub fn replaces_preview(previous: &Action, next: &Action) -> bool {
     matches!(
         (previous, next),
@@ -313,6 +341,41 @@ mod tests {
         for text in ["", "javascript:alert(1)", "hello", "c:", "/relative"] {
             assert!(pasted_path(text).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn wheel_volume_follows_scroll_distance() {
+        let mut wheel = WheelVolume::default();
+        let mut scroll = |deltas: &[f64]| -> Vec<f64> {
+            deltas
+                .iter()
+                .filter_map(|delta| match wheel.scroll(*delta) {
+                    Some(Action::ChangeVolume { delta }) => Some(delta),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(scroll(&[-100.0, -99.999, 100.0]), [5.0, 5.0, -5.0]);
+        assert_eq!(scroll(&[4.0; 60]), [-5.0, -5.0]);
+        assert!(scroll(&[0.0]).is_empty());
+        assert!(scroll(&[-90.0]).is_empty());
+        assert_eq!(scroll(&[-10.0]), [5.0]);
+        assert!(scroll(&[90.0, -90.0]).is_empty());
+        assert_eq!(scroll(&[-260.0]), [15.0]);
+    }
+
+    #[test]
+    fn wheel_rounding_does_not_count_toward_a_reverse_scroll() {
+        let mut wheel = WheelVolume::default();
+        assert!(matches!(
+            wheel.scroll(99.6),
+            Some(Action::ChangeVolume { delta: -5.0 })
+        ));
+        assert!(wheel.scroll(-99.4).is_none());
+        assert!(matches!(
+            wheel.scroll(-0.6),
+            Some(Action::ChangeVolume { delta: 5.0 })
+        ));
     }
 
     #[test]

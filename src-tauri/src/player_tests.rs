@@ -317,6 +317,42 @@ fn opening_one_episode_queues_the_later_episodes() {
 }
 
 #[test]
+fn keys_that_mpv_would_reject_send_nothing() {
+    for action in [
+        Action::Previous,
+        Action::Next,
+        Action::FrameStep { backwards: true },
+        Action::FrameStep { backwards: false },
+    ] {
+        let mut p = player();
+        p.dispatch(action).unwrap();
+        assert!(
+            p.transport.commands.is_empty(),
+            "{:?}",
+            p.transport.commands
+        );
+    }
+
+    for (current, repeat, switches) in [(0, "no", true), (1, "no", false), (1, "inf", true)] {
+        let mut p = player();
+        p.state.idle_active = false;
+        p.state.apply("loop-playlist", json!(repeat));
+        let entries: Vec<Value> = (0..2)
+            .map(|index| json!({"id": index + 1, "filename": "a.mkv", "current": index == current}))
+            .collect();
+        p.transport
+            .properties
+            .insert("playlist".into(), json!(entries));
+        p.dispatch(Action::Next).unwrap();
+        assert_eq!(
+            has_command(&p.transport.commands, "playlist-next"),
+            switches,
+            "entry {current}, repeat {repeat}"
+        );
+    }
+}
+
+#[test]
 fn next_updates_resume_before_switching_at_the_playback_boundaries() {
     for (position, duration, command) in [
         (9.0, 120.0, "delete-watch-later-config"),
@@ -326,6 +362,7 @@ fn next_updates_resume_before_switching_at_the_playback_boundaries() {
         (60.0, 119.0, "delete-watch-later-config"),
     ] {
         let mut p = player();
+        p.state.idle_active = false;
         set_position(&mut p, position, duration);
         p.dispatch(Action::Next).unwrap();
         assert_eq!(
@@ -772,6 +809,7 @@ fn b3_previous_restarts_after_three_seconds_and_with_one_entry() {
     assert_eq!(p.transport.commands, vec![json!(["seek", 0, "absolute"])]);
 
     let mut single = player();
+    single.state.idle_active = false;
     single.state.duration = 180.0;
     single.state.time_pos = 2.0;
     single.state.playlist = queue(0, 1);
@@ -1134,6 +1172,7 @@ fn failed_resume_persistence_aborts_every_explicit_switch() {
         (
             "write-watch-later-config",
             Box::new(|p: &mut Player<RecordingMpv>| {
+                p.state.idle_active = false;
                 set_position(p, 60.0, 180.0);
                 assert!(p.dispatch(Action::Next).is_err());
                 assert!(!has_command(&p.transport.commands, "playlist-next"));

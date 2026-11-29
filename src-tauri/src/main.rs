@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod job;
 mod player;
 
 use player::{Action, LegacyPreferences, Player, Transport, View, OBSERVED};
@@ -123,7 +124,7 @@ impl Engine {
                 config.join("watch_later").display()
             ));
         }
-        let child = command
+        let mut child = command
             .arg(format!("--wid={hwnd}"))
             .arg(format!("--input-ipc-server={pipe}"))
             .arg(format!("--config-dir={}", config.display()))
@@ -152,8 +153,8 @@ impl Engine {
             ])
             .spawn()
             .map_err(|e| format!("Could not start mpv ({}): {e}", exe.display()))?;
+        job::kill_with_reel(&child);
 
-        let mut child = child;
         let connections =
             Conn::connect(&pipe).and_then(|conn| Conn::connect(&pipe).map(|events| (conn, events)));
         let (conn, events) = match connections {

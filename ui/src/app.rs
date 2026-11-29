@@ -15,7 +15,7 @@ use reel_model::{
 use reel_ui::{
     accept_revision, active_skip_with_markers, clock, display_title, file_name,
     intro_from_current_chapter, no_intro_note, pasted_path, record_progress, repeat_label,
-    replaces_preview, shortcut, Markers, PointerWake, Shortcut, SkipTarget,
+    replaces_preview, shortcut, Markers, PointerWake, Shortcut, SkipTarget, WheelVolume,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -110,6 +110,7 @@ pub struct App {
     pinned: bool,
     dropping: bool,
     chrome: PointerWake,
+    wheel: WheelVolume,
     press: Option<(i32, i32)>,
     scrub: Option<f64>,
     scrub_request: Option<u64>,
@@ -590,6 +591,7 @@ impl Component for App {
             pinned: false,
             dropping: false,
             chrome: PointerWake::shown(now()),
+            wheel: WheelVolume::default(),
             press: None,
             scrub: None,
             scrub_request: None,
@@ -702,13 +704,11 @@ impl Component for App {
                     target_element(&event).as_ref(),
                     "[role=menu], #queue, [role=dialog]",
                 ) {
-                    self.send(
-                        ctx,
-                        Action::ChangeVolume {
-                            delta: if event.delta_y() < 0.0 { 5.0 } else { -5.0 },
-                        },
-                    );
+                    if let Some(action) = self.wheel.scroll(event.delta_y()) {
+                        self.send(ctx, action);
+                    }
                 }
+                return false;
             }
             Msg::Wake => return self.wake(),
             Msg::Tick => {
