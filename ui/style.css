@@ -115,7 +115,7 @@ input[type=range]:disabled { cursor: default; opacity: .4; }
 .buffer { border-radius: 99px; background: #ffffff50; }
 .chapters { right: 0; z-index: 2; }
 .chapters i { position: absolute; height: 100%; width: 2px; background: #111b; }
-.seek-tooltip { --tooltip-inset: 36px; position: absolute; bottom: calc(100% + var(--playback-title-height) + 6px); left: clamp(var(--tooltip-inset), var(--seek-position), calc(100% - var(--tooltip-inset))); width: 0; display: flex; justify-content: center; pointer-events: none; }
+.seek-tooltip { --tooltip-inset: 36px; position: absolute; bottom: calc(100% + var(--playback-title-height) + 6px); left: clamp(var(--tooltip-inset), var(--seek-position), calc(100% - var(--tooltip-inset))); width: 0; display: flex; justify-content: center; pointer-events: none; z-index: 21; }
 .seek-tooltip[hidden] { display: none; }
 .seek-tooltip:has(span) { --tooltip-inset: 102px; }
 .seek-tooltip-content { flex: none; background: #1c1c20; padding: 6px 10px; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
