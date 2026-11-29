@@ -154,17 +154,7 @@ impl QueueStore {
         edit: impl FnOnce(&mut BTreeMap<String, SavedQueue>) -> Result<bool, String>,
     ) -> Result<(), String> {
         let path = self.path.with_file_name("playlists.json");
-        if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.with_extension("lock"))
-            .map_err(|error| error.to_string())?;
-        lock.lock().map_err(|error| error.to_string())?;
+        let _lock = lock_for_update(&path)?;
         let mut playlists = read_playlists(&path)?;
         if edit(&mut playlists)? {
             write_json(&path, &playlists)?;
@@ -181,9 +171,30 @@ impl QueueStore {
 }
 
 fn read_playlists(path: &Path) -> Result<BTreeMap<String, SavedQueue>, String> {
+    read_json_or_default(path)
+}
+
+pub(super) fn lock_for_update(path: &Path) -> Result<File, String> {
+    if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .map_err(|error| error.to_string())?;
+    lock.lock().map_err(|error| error.to_string())?;
+    Ok(lock)
+}
+
+pub(super) fn read_json_or_default<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> Result<T, String> {
     match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data).map_err(|error| error.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(error) => Err(error.to_string()),
     }
     .map_err(|error| format!("{}: {error}", path.display()))
@@ -269,9 +280,17 @@ impl<T: Transport> Player<T> {
     }
 
     pub(super) fn restore_queue(&mut self) -> Result<(), String> {
-        let queue = self.queue.current.clone().available();
+        let mut queue = self.queue.current.clone().available();
         if queue.paths.len() != self.queue.current.paths.len() {
             self.queue.save_state = QueueSaveState::PreserveOfflinePaths;
+        }
+        if let [only] = queue.paths.as_slice() {
+            if !only.contains("://") {
+                let later = super::markers::later_episodes(Path::new(only));
+                queue
+                    .paths
+                    .extend(later.iter().map(|path| path.to_string_lossy().into_owned()));
+            }
         }
         self.load_queue(&queue)
     }

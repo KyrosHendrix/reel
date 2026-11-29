@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod job;
 mod player;
 
 use player::{Action, LegacyPreferences, Player, Transport, View, OBSERVED};
@@ -82,6 +83,7 @@ enum Work {
     Action(Action, Reply),
     Event(Value),
     ExportPlaylist(Option<String>, Option<std::path::PathBuf>, Reply),
+    Markers(String, player::markers::Markers),
     Shutdown(mpsc::Sender<()>),
 }
 
@@ -122,7 +124,7 @@ impl Engine {
                 config.join("watch_later").display()
             ));
         }
-        let child = command
+        let mut child = command
             .arg(format!("--wid={hwnd}"))
             .arg(format!("--input-ipc-server={pipe}"))
             .arg(format!("--config-dir={}", config.display()))
@@ -151,8 +153,8 @@ impl Engine {
             ])
             .spawn()
             .map_err(|e| format!("Could not start mpv ({}): {e}", exe.display()))?;
+        job::kill_with_reel(&child);
 
-        let mut child = child;
         let connections =
             Conn::connect(&pipe).and_then(|conn| Conn::connect(&pipe).map(|events| (conn, events)));
         let (conn, events) = match connections {
@@ -172,8 +174,22 @@ impl Engine {
             .filter(|arg| !arg.starts_with("--"))
             .collect();
         let preferences_path = config_root.join("preferences.json");
+        let marker_sender = sender.clone();
+        let analyzer = player::markers::spawn_analyzer(
+            exe.clone(),
+            preferences_path.with_file_name("markers.json"),
+            move |media, markers| {
+                let _ = marker_sender.send(Work::Markers(media, markers));
+            },
+        );
         thread::spawn(move || {
-            run_player(Player::new(conn, preferences_path), receiver, handle, files)
+            run_player(
+                Player::new(conn, preferences_path),
+                receiver,
+                handle,
+                files,
+                analyzer,
+            )
         });
         Ok(Engine {
             sender,
@@ -201,6 +217,7 @@ fn run_player(
     receiver: mpsc::Receiver<Work>,
     app: AppHandle,
     files: Vec<String>,
+    analyzer: mpsc::Sender<String>,
 ) {
     if let Err(error) = player.initialize(files) {
         let _ = app.emit("player-notice", error);
@@ -209,6 +226,7 @@ fn run_player(
     let mut last_save = Instant::now();
     let mut state_revision = player.revision();
     let mut save_failed = false;
+    let mut analyzed_path = None;
     let mut save_preferences = |player: &mut Player<Conn>| match player.save() {
         Ok(()) => save_failed = false,
         Err(error) if !save_failed => {
@@ -304,6 +322,14 @@ fn run_player(
                 };
                 let _ = reply.send(result);
             }
+            Ok(Work::Markers(media, markers)) => {
+                let previous = player.revision();
+                player.set_markers(media, markers);
+                if player.revision() != previous {
+                    state_revision = player.revision();
+                    let _ = app.emit("player-state", player.view());
+                }
+            }
             Ok(Work::Shutdown(reply)) => {
                 save_preferences(&mut player);
                 player.shutdown();
@@ -312,6 +338,13 @@ fn run_player(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let intro_changed = std::mem::take(&mut player.intro_changed);
+        if intro_changed || player.state.path != analyzed_path {
+            analyzed_path = player.state.path.clone();
+            if let Some(media) = &analyzed_path {
+                let _ = analyzer.send(media.clone());
+            }
         }
         if last_save.elapsed() >= Duration::from_millis(300) {
             save_preferences(&mut player);
@@ -467,13 +500,22 @@ async fn player_snapshot(
 }
 
 fn main() {
+    let quiet = std::env::args().skip(1).any(|arg| arg == "--quiet");
+    let mut context = tauri::generate_context!();
+    if quiet {
+        for window in &mut context.config_mut().app.windows {
+            window.visible = false;
+            window.focus = false;
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             match Engine::start(app) {
                 Ok(engine) => {
                     app.manage(engine);
                 }
+                Err(error) if quiet => return Err(error.into()),
                 Err(error) => {
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.hide();
@@ -498,7 +540,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![player_action, player_snapshot])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Reel");
 }
 

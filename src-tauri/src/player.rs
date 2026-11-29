@@ -1,7 +1,11 @@
-use queue::{write_json, QueueStore};
+use markers::{edit_store, later_episodes, learned::forget_rejected, Markers};
+use queue::{lock_for_update, read_json_or_default, write_json, QueueStore};
 pub use reel_model::*;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub const OBSERVED: &[&str] = &[
     "path",
@@ -41,9 +45,12 @@ pub struct Player<T> {
     pub preferences: Preferences,
     revision: u64,
     preferences_path: PathBuf,
+    intro_ranges: BTreeMap<String, IntroRange>,
+    markers: Option<(String, Markers)>,
     queue: QueueStore,
     migrated: bool,
     pub dirty: bool,
+    pub intro_changed: bool,
 }
 
 pub fn should_resume(position: Option<f64>, duration: Option<f64>) -> bool {
@@ -74,15 +81,21 @@ impl<T: Transport> Player<T> {
             100.0
         };
         let queue = QueueStore::read(preferences_path.with_file_name("queue.json"));
+        let intro_ranges =
+            read_json_or_default(&preferences_path.with_file_name("intro-ranges.json"))
+                .unwrap_or_default();
         Self {
             transport,
             state: PlayerState::default(),
             preferences,
             revision: 0,
             preferences_path,
+            intro_ranges,
+            markers: None,
             queue,
             migrated,
             dirty: false,
+            intro_changed: false,
         }
     }
 
@@ -92,7 +105,83 @@ impl<T: Transport> Player<T> {
             state: self.state.clone(),
             preferences: self.preferences.clone(),
             saved_playlists: self.queue.names.clone(),
+            intro_range: self
+                .state
+                .path
+                .as_ref()
+                .and_then(|path| self.intro_ranges.get(path))
+                .copied()
+                .filter(|range| !self.state.idle_active && range.valid_for(self.state.duration)),
+            detected_intro: self
+                .current_markers()
+                .filter(|markers| !markers.intro_dismissed)
+                .and_then(|markers| markers.intro)
+                .filter(|range| range.valid_for(self.state.duration)),
+            credits_start: self
+                .current_markers()
+                .and_then(|markers| markers.credits)
+                .filter(|start| *start > 0.0 && *start < self.state.duration),
+            no_intro: self.no_intro_reason(),
         }
+    }
+
+    fn no_intro_reason(&self) -> Option<NoIntroReason> {
+        if self.state.idle_active || self.state.path.is_none() {
+            return None;
+        }
+        match self.current_markers() {
+            None => Some(NoIntroReason::Checking),
+            Some(markers) if markers.intro_dismissed => Some(NoIntroReason::Ignored),
+            Some(markers) => markers.no_intro.filter(|_| markers.intro.is_none()),
+        }
+    }
+
+    fn current_markers(&self) -> Option<&Markers> {
+        let (media, markers) = self.markers.as_ref()?;
+        (!self.state.idle_active && self.state.path.as_ref() == Some(media)).then_some(markers)
+    }
+
+    pub fn set_markers(&mut self, media: String, markers: Markers) {
+        if self.state.path.as_ref() == Some(&media)
+            && self.markers.as_ref() != Some(&(media.clone(), markers.clone()))
+        {
+            self.markers = Some((media, markers));
+            self.revision += 1;
+        }
+    }
+
+    fn ignore_detected_intro(&mut self, media: String) -> Result<(), String> {
+        if self.state.idle_active || self.state.path.as_deref() != Some(media.as_str()) {
+            return Err("The current video changed".into());
+        }
+        let Some((known, markers)) = self.markers.as_mut().filter(|(known, _)| *known == media)
+        else {
+            return Err("The current video changed".into());
+        };
+        forget_rejected(
+            &self.preferences_path.with_file_name("intro-prints.json"),
+            known,
+            markers.matched.as_deref(),
+        )?;
+        edit_store(
+            &self.preferences_path.with_file_name("markers.json"),
+            |entries| {
+                let displayed = Markers {
+                    version: 0,
+                    ..markers.clone()
+                };
+                let entry = entries
+                    .entry(known.clone())
+                    .or_insert_with(|| displayed.clone());
+                if (entry.size, entry.modified) != (markers.size, markers.modified) {
+                    *entry = displayed;
+                }
+                entry.intro_dismissed = true;
+            },
+        )?;
+        markers.intro_dismissed = true;
+        self.intro_changed = true;
+        Ok(())
     }
 
     pub fn progress(&self, state_revision: u64) -> PlaybackProgress {
@@ -170,6 +259,31 @@ impl<T: Transport> Player<T> {
         Ok(())
     }
 
+    fn update_intro_range(
+        &mut self,
+        media: String,
+        range: Option<IntroRange>,
+    ) -> Result<(), String> {
+        if self.state.idle_active || self.state.path.as_deref() != Some(media.as_str()) {
+            return Err("The current video changed".into());
+        }
+        if range.is_some_and(|range| !range.valid_for(self.state.duration)) {
+            return Err("The intro must end after its start and before the video ends".into());
+        }
+        let path = self.preferences_path.with_file_name("intro-ranges.json");
+        let _lock = lock_for_update(&path)?;
+        let mut ranges: BTreeMap<String, IntroRange> = read_json_or_default(&path)?;
+        if let Some(range) = range {
+            ranges.insert(media, range);
+        } else {
+            ranges.remove(&media);
+        }
+        write_json(&path, &ranges)?;
+        self.intro_ranges = ranges;
+        self.intro_changed = true;
+        Ok(())
+    }
+
     fn set(&mut self, name: &str, value: Value) -> Result<(), String> {
         self.transport
             .request(json!(["set_property", name, value]))?;
@@ -210,6 +324,16 @@ impl<T: Transport> Player<T> {
             .iter()
             .position(|entry| entry.current == Some(true))
             .is_none_or(|index| index == 0)
+    }
+
+    fn on_last_queue_entry(&mut self) -> Result<bool, String> {
+        let playlist = self
+            .transport
+            .request(json!(["get_property", "playlist"]))?;
+        Ok(playlist
+            .as_array()
+            .and_then(|entries| entries.last())
+            .is_some_and(|entry| entry["current"] == true))
     }
 
     fn queue_entry(&mut self, id: i64) -> Result<Option<(usize, bool)>, String> {
@@ -270,16 +394,21 @@ impl<T: Transport> Player<T> {
                 return Err("File selection requires the native dialog".into())
             }
             Action::OpenPaths { paths, append } => {
-                let (subtitles, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| {
-                    path.rsplit('.').next().is_some_and(|ext| {
-                        SUBTITLE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
-                    })
-                });
+                let (subtitles, mut media): (Vec<_>, Vec<_>) =
+                    paths.into_iter().partition(|path| {
+                        path.rsplit('.').next().is_some_and(|ext| {
+                            SUBTITLE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+                        })
+                    });
                 if media.is_empty() {
                     for path in subtitles {
                         self.transport.request(json!(["sub-add", path, "select"]))?;
                     }
                 } else {
+                    if !append && media.len() == 1 && !media[0].contains("://") {
+                        let later = later_episodes(Path::new(&media[0]));
+                        media.extend(later.iter().map(|path| path.to_string_lossy().into_owned()));
+                    }
                     if !append {
                         self.persist_resume_before_switch()?;
                         self.queue.begin_replacement();
@@ -380,7 +509,7 @@ impl<T: Transport> Player<T> {
                     notice = Some(format!("{value}×"));
                 }
             }
-            Action::Previous => {
+            Action::Previous if !self.state.idle_active => {
                 let restart = self.state.time_pos > 3.0
                     || self.state.playlist.len() < 2
                     || (self.on_first_queue_entry() && !repeats(&self.state.loop_playlist));
@@ -392,10 +521,12 @@ impl<T: Transport> Player<T> {
                     self.queue.observe_change();
                 }
             }
-            Action::Next => {
-                self.persist_resume_before_switch()?;
-                self.transport.request(json!(["playlist-next"]))?;
-                self.queue.observe_change();
+            Action::Next if !self.state.idle_active => {
+                if repeats(&self.state.loop_playlist) || !self.on_last_queue_entry()? {
+                    self.persist_resume_before_switch()?;
+                    self.transport.request(json!(["playlist-next"]))?;
+                    self.queue.observe_change();
+                }
             }
             Action::CycleRepeat => {
                 let all = repeats(&self.state.loop_playlist);
@@ -469,7 +600,7 @@ impl<T: Transport> Player<T> {
             Action::ExportPlaylist { .. } => {
                 return Err("Playlist export requires the native save dialog".into())
             }
-            Action::FrameStep { backwards } => {
+            Action::FrameStep { backwards } if !self.state.idle_active => {
                 self.transport.request(json!([if backwards {
                     "frame-back-step"
                 } else {
@@ -509,6 +640,18 @@ impl<T: Transport> Player<T> {
                     (current.as_i64().unwrap_or(0) + 90).rem_euclid(360)
                 };
                 self.set("video-rotate", json!(angle))?;
+            }
+            Action::SaveIntro { path, range } => {
+                self.update_intro_range(path, Some(range))?;
+                notice = Some("Intro timing saved".into());
+            }
+            Action::ClearIntro { path } if self.intro_ranges.contains_key(&path) => {
+                self.update_intro_range(path, None)?;
+                notice = Some("Intro timing removed".into());
+            }
+            Action::ClearIntro { path } => {
+                self.ignore_detected_intro(path)?;
+                notice = Some("Detected intro ignored".into());
             }
             Action::Screenshot if !self.state.idle_active => {
                 self.transport.request(json!(["screenshot"]))?;
@@ -616,4 +759,5 @@ fn clock(seconds: f64) -> String {
 #[path = "player_tests.rs"]
 mod tests;
 
+pub mod markers;
 mod queue;

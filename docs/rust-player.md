@@ -1,6 +1,6 @@
 # Rust player ownership
 
-Rust owns both Reel's interface and playback policy. The UI runs as Yew WebAssembly inside Tauri; the native player worker controls mpv. See the [interface migration record](rust-ui-migration.md) for the choice to keep the transparent webview.
+Rust owns both Reel's interface and playback policy. The UI runs as Yew WebAssembly inside Tauri; the native player worker controls mpv. See the [interface migration record](rust-ui-migration.md) for the choice to keep the transparent webview. Domain terms are defined in the [glossary](../GLOSSARY.md). The ownership decision is recorded in [ADR 0002](adr/0002-single-player-worker.md).
 
 ## Caller contract
 
@@ -18,7 +18,7 @@ The worker coalesces consecutive seek previews without crossing exact seek commi
 
 ## State and persistence
 
-The native worker owns volume, remaining-time preference, and subtitle appearance. The interface owns only temporary drafts, the open menu, queue visibility, and window-interaction state.
+The native worker owns volume, remaining-time preference, subtitle appearance, the saved queue, playlists, and saved intros. A separate analyzer thread detects intros and credits, caches them in `markers.json`, keeps the learned intros in `intro-prints.json`, and sends the results to the worker's mailbox; the worker records ignored intros in `markers.json` and discards the rejected learned intro, both under a file lock. After a saved intro changes or a detected intro is ignored, the worker asks the analyzer to look at the current file again. A snapshot carries either a detected intro or the reason there is none. The interface owns only temporary drafts, the open menu, queue visibility, and window-interaction state.
 
 Preferences keep the existing configuration path and JSON shape. The first snapshot can import old webview preferences once; existing native preferences win afterward. Tests isolate both native configuration and the webview profile.
 

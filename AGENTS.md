@@ -1,1 +1,134 @@
-- Never write code comments in this repository, including inline, block, and documentation comments.
+- Reel is a Windows-only media player: a Yew (WebAssembly) interface in a transparent Tauri 2 webview over an external mpv process driven through a named pipe.
+- `crates/reel-model` is shared by `src-tauri` (package `reel`) and `ui` (package `reel-ui`). Keep it free of dependencies on either, and keep those two independent of each other.
+- The three crates are separate Cargo projects with no workspace. Pass `--manifest-path` from the repository root.
+- Day-to-day work lands on `dev`. `main` is the GitHub default branch and trails it.
+- There is no CI. The checks under Checks run only when you run them.
+- `README.md` owns build, run, and user data instructions. `docs/rust-player.md` owns the interface contract and playback ownership. `GLOSSARY.md` owns domain terms, and `docs/adr/` owns decisions.
+- The migration, verification, and benchmark records in `docs/` and their `.tsv` logs are history. Do not rewrite past results to match current code. `docs/spec/` is ignored by Git and describes planned work, not current behavior.
+- Use the terms in `GLOSSARY.md` for new names, tests, interface text, and documentation. Existing identifiers and interface text may predate it, such as mpv's `playlist` for the Queue. Rename them only when the task asks. Update the glossary when a domain term is added or changes meaning.
+- Read the relevant ADRs before changing the interface stack or playback ownership. Do not reverse a recorded decision without saying so.
+- Bump Reel's application version when shipping an update. Keep `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and the `reel` package entry in `src-tauri/Cargo.lock` in sync.
+- `src-tauri/mpv/` comes from `scripts/fetch-mpv.ps1`, which downloads the latest upstream release. `dist/` and `src-tauri/gen/` are generated. Do not hand-edit any of them.
+- Update this file in the same change that makes one of its rules wrong or adds a convention future agents need.
+
+## No comments
+
+- Never write code comments in this repository, including inline, block, and documentation comments. This includes `TODO` and `shortcut:` markers. Report a known limit in your reply instead.
+- `src-tauri/tests/no_comments.rs` enforces this on Git-listed and untracked files that are not ignored: Rust (including doc attributes), JavaScript, TypeScript, CSS, HTML, SVG, PowerShell, TOML, Python, and shell.
+
+## Source language
+
+- Write application code in Rust. `scripts/check-rust.ps1` fails on any `.ts` or `.tsx` file under `ui/`, when Rust is not the majority of the source bytes it counts, or when the release build stops starting with `trunk build` or invokes npm, Vite, or `tsc`.
+- In application code, keep JavaScript that calls `window.__TAURI__` in the inline binding in `ui/src/bridge.rs`.
+- `package.json` serves only the developer scripts in `scripts/`. The application build must not depend on Node.js.
+
+## Playback worker
+
+- Only the thread running `run_player` in `src-tauri/src/main.rs` touches `Player` and its command pipe. Other threads send `Work` into its mailbox.
+- Keep file dialogs and long work off that thread. Dialogs run in `spawn_blocking` inside `player_action`, and marker analysis has its own thread.
+- Keep the command and event pipes separate. Reads and writes on one pipe block each other.
+- Pass every mpv process Reel spawns to `job::kill_with_reel`, so mpv cannot outlive a Reel that was killed or crashed.
+- Increase `Player`'s revision for every change the interface must show. The interface drops snapshots whose revision is not newer.
+- `time-pos` and `demuxer-cache-time` changes go out as `player-progress`, which applies only on top of the matching full snapshot. Other changes need `player-state`.
+- Coalesce only consecutive previews. `coalesce_seek_previews` and `replaces_preview` must never cross an exact seek or an unrelated action.
+
+## Adding actions and mpv properties
+
+- Add an action to `Action` in `crates/reel-model/src/lib.rs`, then handle it in `Player::dispatch`. `dispatch` ends in `_ => {}`, so a missing arm compiles and silently does nothing. Add a test that proves the arm runs.
+- An action that needs a native dialog is resolved in `player_action` before it reaches the worker.
+- A new keyboard shortcut goes in `shortcut` in `ui/src/lib.rs`, in the list in `help_view`, and in the `shortcuts_cover_playback_without_ctrl_leaking` test.
+- To read a new mpv property, add it to `OBSERVED`, add a `PlayerState` field and its default, and add an arm to `PlayerState::apply`. `apply` also ignores unknown names.
+- `PlayerState` serializes in kebab-case. In `apply`, turn a null or invalid mpv value into a safe default.
+
+## Resume, queue, and saved data
+
+- Call `persist_resume_before_switch` before a command that switches or replaces the current file, and abort the switch if it fails. Otherwise the person loses their Resume Position. `shutdown` applies the same `should_resume` rule itself.
+- Resolve queue actions by entry ID against mpv's live playlist, as `queue_entry` and `move_queue` do. Positions held by the interface can be stale.
+- Report queue changes to `QueueStore`. Call `mark_edited` after a person's edit and `observe_change` for playback movement. Wrap a replacement in `begin_replacement` and `track_replacement`. These keep Unavailable Media in the Saved Queue until a replacement loads.
+- Save through `write_json`, which replaces the file atomically. For `playlists.json`, `intro-ranges.json`, `markers.json`, and `intro-prints.json`, take `lock_for_update` and re-read inside the lock, because several Reel windows can write them. `edit_store` does both for `markers.json`.
+- Keep saved JSON readable by the new version: give new fields a default and do not rename existing ones. A `preferences.json` or `queue.json` that fails to parse loads as empty, and a later save overwrites it.
+- Set `REEL_CONFIG_DIR` and `WEBVIEW2_USER_DATA_FOLDER` to temporary directories when you launch Reel for testing. Without them it reads and writes the person's real data.
+
+## Intro and credits detection
+
+- Increment `VERSION` in `src-tauri/src/player/markers.rs` when a change alters analysis results. Otherwise cached results keep being used.
+- Increment `PRINT_VERSION` in `src-tauri/src/player/markers/learned.rs` when a change alters the audio fingerprint. Old Learned Intros are then ignored. Those from Saved Intros are rebuilt while their files exist.
+- Only the analyzer thread decodes audio and adds Learned Intros. Read `docs/adr/0003-learn-intros-per-series.md` before adding another intro source.
+- Preserve `intro_dismissed` when re-analyzing an unchanged file, and cache only complete analyses.
+- Opening a file and restoring a one-entry queue both use `later_episodes`. Check both when you change episode parsing.
+
+## Interface
+
+- `app.rs`, `bridge.rs`, and `widgets.rs` compile only for `wasm32`, so host tests never build them. Put testable logic in `ui/src/lib.rs`, `skip.rs`, or `title.rs`, and run the WebAssembly Clippy check after interface changes.
+- In Cinema Mode, `App::update` drops every `Msg` missing from its allow-list. Add a new background or reply message to that list, and disable or hide each new control while `self.cinema` is set.
+- A new Tauri window method needs its permission in `src-tauri/capabilities/default.json`.
+- A new `Icon` name needs a path in `ui/src/widgets.rs`. An unknown name renders an empty icon without an error.
+- Do not re-render when nothing visible changed. Pointer movement over visible controls returns `false` through `PointerWake`.
+- `scripts/verify-subtitles.ts` and `scripts/check-cinema.js` find elements by ID, class, label, and text. Update them with the markup they check.
+
+## Style
+
+- Update a shared saved file from its contents on disk, not from the copy in memory.
+
+Good:
+
+```rust
+let path = self.preferences_path.with_file_name("intro-ranges.json");
+let _lock = lock_for_update(&path)?;
+let mut ranges: BTreeMap<String, IntroRange> = read_json_or_default(&path)?;
+ranges.insert(media, range);
+write_json(&path, &ranges)?;
+self.intro_ranges = ranges;
+```
+
+Bad:
+
+```rust
+self.intro_ranges.insert(media, range);
+write_json(&path, &self.intro_ranges)?;
+```
+
+## Testing
+
+- Test playback policy in `src-tauri/src/player_tests.rs` with `RecordingMpv`. Set `fail` to reject a command, use `set_position` for timing, and assert on sent commands, `view()`, or saved files.
+- Run interface tests with `--lib`.
+- `reel-model` has no tests. Running `cargo test` on it creates an untracked `Cargo.lock`.
+- `real_episode_markers` is ignored by default. To run it, set `REEL_MPV` and `REEL_MARKER_SAMPLE`.
+- Rust tests do not cover the packaged application. Use the native checks for changes to startup, IPC, the interface, or real mpv behavior.
+- Native UI checks open real windows. The startup smoke test uses `--quiet` to keep its window hidden. Rebuild with the embedded-asset command before running either check.
+
+## Checks
+
+Run from the repository root, one at a time and in this order. The `.tests.ps1` scripts write temporary violations into the tree, so a gate running alongside them can fail.
+
+```powershell
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo fmt --manifest-path ui/Cargo.toml -- --check
+cargo fmt --manifest-path crates/reel-model/Cargo.toml -- --check
+cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo clippy --manifest-path ui/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path ui/Cargo.toml --lib
+./scripts/check-rust.ps1
+./scripts/check-rust.tests.ps1
+./scripts/check-comments.ps1
+./scripts/check-comments.tests.ps1
+```
+
+- The existing `.rsrc merge failure: multiple non-default manifests` linker warning does not fail the build.
+
+Native checks, after the build. `verify-subtitles.ts` needs `ffmpeg` on `PATH`:
+
+```powershell
+cargo tauri build --debug --no-bundle --ci --config src-tauri/tauri.conf.json
+./scripts/smoke-player.ps1
+npm ci
+node scripts/verify-subtitles.ts src-tauri/target/debug/reel.exe
+node scripts/verify-subtitles.ts src-tauri/target/debug/reel.exe --player-features
+```
+
+When shipping, also build the installer. Building it does not authorize installing it:
+
+```powershell
+cargo tauri build --ci --config src-tauri/tauri.conf.json
+```

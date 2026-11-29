@@ -54,6 +54,305 @@ fn set_position(p: &mut Player<RecordingMpv>, position: f64, duration: f64) {
 }
 
 #[test]
+fn intro_ranges_persist_for_each_video_and_can_be_cleared() {
+    let mut p = player();
+    let first = "episode-1.mkv";
+    let second = "episode-2.mkv";
+    let range = IntroRange {
+        start: 100.0,
+        end: 191.0,
+    };
+    p.state.idle_active = false;
+    set_position(&mut p, 120.0, 3000.0);
+    p.state.path = Some(first.into());
+    p.dispatch(Action::SaveIntro {
+        path: first.into(),
+        range,
+    })
+    .unwrap();
+    assert_eq!(p.view().intro_range, Some(range));
+
+    let mut reopened = Player::new(RecordingMpv::default(), p.preferences_path.clone());
+    reopened.state = p.state.clone();
+    assert_eq!(reopened.view().intro_range, Some(range));
+    reopened.state.path = Some(second.into());
+    assert_eq!(reopened.view().intro_range, None);
+    assert!(reopened
+        .dispatch(Action::ClearIntro { path: first.into() })
+        .is_err());
+    assert!(reopened
+        .dispatch(Action::SaveIntro {
+            path: second.into(),
+            range: IntroRange {
+                start: 100.0,
+                end: 3001.0
+            },
+        })
+        .is_err());
+    reopened
+        .dispatch(Action::SaveIntro {
+            path: second.into(),
+            range,
+        })
+        .unwrap();
+
+    p.dispatch(Action::ClearIntro { path: first.into() })
+        .unwrap();
+    let mut cleared = Player::new(RecordingMpv::default(), p.preferences_path.clone());
+    cleared.state = p.state.clone();
+    assert_eq!(cleared.view().intro_range, None);
+    cleared.state.path = Some(second.into());
+    assert_eq!(cleared.view().intro_range, Some(range));
+}
+
+#[test]
+fn detected_markers_reach_the_view_and_can_be_ignored() {
+    let mut p = player();
+    let media = "episode-3.mkv";
+    let detected = Markers {
+        intro: Some(IntroRange {
+            start: 92.2,
+            end: 190.9,
+        }),
+        credits: Some(3285.7),
+        ..Markers::default()
+    };
+    p.state.idle_active = false;
+    set_position(&mut p, 120.0, 3332.0);
+    p.set_markers("other.mkv".into(), detected.clone());
+    assert_eq!(p.view().detected_intro, None);
+    p.state.path = Some(media.into());
+    let revision = p.revision();
+    p.set_markers(media.into(), detected.clone());
+    assert!(p.revision() > revision);
+    assert_eq!(p.view().detected_intro, detected.intro);
+    assert_eq!(p.view().credits_start, Some(3285.7));
+    let store = p.preferences_path.with_file_name("markers.json");
+    p.dispatch(Action::ClearIntro { path: media.into() })
+        .unwrap();
+    assert_eq!(p.view().detected_intro, None);
+    assert_eq!(p.view().credits_start, Some(3285.7));
+    let saved: BTreeMap<String, Markers> = read_json_or_default(&store).unwrap();
+    assert!(saved[media].intro_dismissed);
+    assert_eq!(saved[media].version, 0);
+    markers::edit_store(&store, |entries| {
+        entries.insert(
+            media.into(),
+            Markers {
+                size: 1,
+                modified: 1,
+                ..Markers::default()
+            },
+        );
+    })
+    .unwrap();
+    p.dispatch(Action::ClearIntro { path: media.into() })
+        .unwrap();
+    let replaced: BTreeMap<String, Markers> = read_json_or_default(&store).unwrap();
+    assert_eq!(
+        (replaced[media].size, replaced[media].intro),
+        (detected.size, detected.intro)
+    );
+    assert!(replaced[media].intro_dismissed);
+    p.state.path = Some("other.mkv".into());
+    assert!(p
+        .dispatch(Action::ClearIntro { path: media.into() })
+        .is_err());
+}
+
+#[test]
+fn the_view_says_why_there_is_no_intro_and_saving_one_asks_for_analysis() {
+    let mut p = player();
+    let media = "Show.S01E01.mkv";
+    p.state.idle_active = false;
+    p.state.path = Some(media.into());
+    set_position(&mut p, 120.0, 3000.0);
+    assert_eq!(p.view().no_intro, Some(NoIntroReason::Checking));
+    p.set_markers(
+        media.into(),
+        Markers {
+            no_intro: Some(NoIntroReason::NothingToCompare),
+            ..Markers::default()
+        },
+    );
+    assert_eq!(p.view().no_intro, Some(NoIntroReason::NothingToCompare));
+    p.dispatch(Action::SaveIntro {
+        path: media.into(),
+        range: IntroRange {
+            start: 100.0,
+            end: 191.0,
+        },
+    })
+    .unwrap();
+    assert!(std::mem::take(&mut p.intro_changed));
+    p.dispatch(Action::ClearIntro { path: media.into() })
+        .unwrap();
+    assert!(p.intro_changed);
+}
+
+#[test]
+fn ignoring_a_learned_match_forgets_the_detected_source_only() {
+    let mut p = player();
+    let media = "Show.S01E05.mkv";
+    let library = p.preferences_path.with_file_name("intro-prints.json");
+    let print = |path: &str, origin: &str| {
+        json!({
+            "season": 1,
+            "source": { "path": path, "size": 1, "modified": 1 },
+            "origin": origin,
+            "range": { "start": 1.0, "end": 41.0 },
+            "version": 1,
+            "frames": "0000000f"
+        })
+    };
+    write_json(
+        &library,
+        &json!({ "show": [print("detected.mkv", "Detected"), print("saved.mkv", "Saved")] }),
+    )
+    .unwrap();
+    p.state.idle_active = false;
+    p.state.path = Some(media.into());
+    set_position(&mut p, 20.0, 3000.0);
+    p.set_markers(
+        media.into(),
+        Markers {
+            intro: Some(IntroRange {
+                start: 1.0,
+                end: 41.0,
+            }),
+            matched: Some("detected.mkv".into()),
+            ..Markers::default()
+        },
+    );
+    p.dispatch(Action::ClearIntro { path: media.into() })
+        .unwrap();
+    assert_eq!(p.view().detected_intro, None);
+    assert_eq!(p.view().no_intro, Some(NoIntroReason::Ignored));
+    let left: Value = read_json_or_default(&library).unwrap();
+    assert_eq!(left["show"].as_array().unwrap().len(), 1);
+    assert_eq!(left["show"][0]["source"]["path"], "saved.mkv");
+}
+
+#[test]
+fn opening_one_episode_queues_the_later_episodes() {
+    let dir = std::env::temp_dir().join(format!("reel-autoqueue-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "Show.S01E01.mkv",
+        "Show.S01E02.mkv",
+        "Show.S01E03.mkv",
+        "Movie.2020.mkv",
+    ] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+    let loaded = |p: &Player<RecordingMpv>| {
+        p.transport
+            .commands
+            .iter()
+            .filter(|command| command[0] == "loadfile")
+            .map(|command| {
+                let path = command[1].as_str().unwrap();
+                let name = Path::new(path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                (name, command[2].as_str().unwrap().to_string())
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut p = player();
+    p.dispatch(Action::OpenPaths {
+        paths: vec![dir.join("Show.S01E02.mkv").to_string_lossy().into_owned()],
+        append: false,
+    })
+    .unwrap();
+    assert_eq!(
+        loaded(&p),
+        [
+            ("Show.S01E02.mkv".to_string(), "replace".to_string()),
+            ("Show.S01E03.mkv".to_string(), "append-play".to_string()),
+        ]
+    );
+    let mut movie = player();
+    movie
+        .dispatch(Action::OpenPaths {
+            paths: vec![dir.join("Movie.2020.mkv").to_string_lossy().into_owned()],
+            append: false,
+        })
+        .unwrap();
+    assert_eq!(loaded(&movie).len(), 1);
+    let mut appended = player();
+    appended
+        .dispatch(Action::OpenPaths {
+            paths: vec![dir.join("Show.S01E01.mkv").to_string_lossy().into_owned()],
+            append: true,
+        })
+        .unwrap();
+    assert_eq!(loaded(&appended).len(), 1);
+    let queue_path = dir.join("profile").join("queue.json");
+    std::fs::create_dir_all(queue_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &queue_path,
+        serde_json::to_vec(&json!({
+            "paths": [dir.join("Show.S01E02.mkv").to_string_lossy()],
+            "active": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut restored = Player::new(
+        RecordingMpv::default(),
+        queue_path.with_file_name("preferences.json"),
+    );
+    restored.initialize(Vec::new()).unwrap();
+    assert_eq!(
+        loaded(&restored)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        ["Show.S01E02.mkv", "Show.S01E03.mkv"]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn keys_that_mpv_would_reject_send_nothing() {
+    for action in [
+        Action::Previous,
+        Action::Next,
+        Action::FrameStep { backwards: true },
+        Action::FrameStep { backwards: false },
+    ] {
+        let mut p = player();
+        p.dispatch(action).unwrap();
+        assert!(
+            p.transport.commands.is_empty(),
+            "{:?}",
+            p.transport.commands
+        );
+    }
+
+    for (current, repeat, switches) in [(0, "no", true), (1, "no", false), (1, "inf", true)] {
+        let mut p = player();
+        p.state.idle_active = false;
+        p.state.apply("loop-playlist", json!(repeat));
+        let entries: Vec<Value> = (0..2)
+            .map(|index| json!({"id": index + 1, "filename": "a.mkv", "current": index == current}))
+            .collect();
+        p.transport
+            .properties
+            .insert("playlist".into(), json!(entries));
+        p.dispatch(Action::Next).unwrap();
+        assert_eq!(
+            has_command(&p.transport.commands, "playlist-next"),
+            switches,
+            "entry {current}, repeat {repeat}"
+        );
+    }
+}
+
+#[test]
 fn next_updates_resume_before_switching_at_the_playback_boundaries() {
     for (position, duration, command) in [
         (9.0, 120.0, "delete-watch-later-config"),
@@ -63,6 +362,7 @@ fn next_updates_resume_before_switching_at_the_playback_boundaries() {
         (60.0, 119.0, "delete-watch-later-config"),
     ] {
         let mut p = player();
+        p.state.idle_active = false;
         set_position(&mut p, position, duration);
         p.dispatch(Action::Next).unwrap();
         assert_eq!(
@@ -509,6 +809,7 @@ fn b3_previous_restarts_after_three_seconds_and_with_one_entry() {
     assert_eq!(p.transport.commands, vec![json!(["seek", 0, "absolute"])]);
 
     let mut single = player();
+    single.state.idle_active = false;
     single.state.duration = 180.0;
     single.state.time_pos = 2.0;
     single.state.playlist = queue(0, 1);
@@ -871,6 +1172,7 @@ fn failed_resume_persistence_aborts_every_explicit_switch() {
         (
             "write-watch-later-config",
             Box::new(|p: &mut Player<RecordingMpv>| {
+                p.state.idle_active = false;
                 set_position(p, 60.0, 180.0);
                 assert!(p.dispatch(Action::Next).is_err());
                 assert!(!has_command(&p.transport.commands, "playlist-next"));
