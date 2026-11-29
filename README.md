@@ -52,6 +52,8 @@ cargo tauri build --debug --no-bundle --ci --config src-tauri/tauri.conf.json
 ./scripts/smoke-player.ps1
 ```
 
+The smoke test launches Reel with `--quiet`, which keeps the window and startup error dialogs hidden for automation.
+
 Two TypeScript scripts remain as optional developer tools, not application code. To run the native UI verification, install Node.js 22.18 or newer and its single development dependency:
 
 ```powershell
