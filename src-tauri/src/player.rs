@@ -65,6 +65,13 @@ fn finite(value: f64) -> Result<f64, String> {
     }
 }
 
+fn restore_appearance(mut appearance: SubtitleAppearance) -> Option<SubtitleAppearance> {
+    if appearance.font == "Consolas" {
+        appearance.font = SubtitleAppearance::default().font;
+    }
+    appearance.valid().then_some(appearance)
+}
+
 impl<T: Transport> Player<T> {
     pub fn new(transport: T, preferences_path: PathBuf) -> Self {
         let migrated = preferences_path.exists();
@@ -72,9 +79,8 @@ impl<T: Transport> Player<T> {
             .ok()
             .and_then(|data| serde_json::from_slice::<Preferences>(&data).ok())
             .unwrap_or_default();
-        if !preferences.subtitle_appearance.valid() {
-            preferences.subtitle_appearance = SubtitleAppearance::default();
-        }
+        preferences.subtitle_appearance =
+            restore_appearance(preferences.subtitle_appearance).unwrap_or_default();
         preferences.volume = if preferences.volume.is_finite() {
             preferences.volume.clamp(0.0, 150.0)
         } else {
@@ -232,7 +238,7 @@ impl<T: Transport> Player<T> {
         if let Some(appearance) = legacy
             .subtitle_appearance
             .and_then(|v| serde_json::from_str::<SubtitleAppearance>(&v).ok())
-            .filter(|v| v.valid())
+            .and_then(restore_appearance)
         {
             self.preferences.subtitle_appearance = appearance;
         }

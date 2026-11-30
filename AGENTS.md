@@ -95,7 +95,7 @@ write_json(&path, &self.intro_ranges)?;
 - `reel-model` has no tests. Running `cargo test` on it creates an untracked `Cargo.lock`.
 - `real_episode_markers` is ignored by default. To run it, set `REEL_MPV` and `REEL_MARKER_SAMPLE`.
 - Rust tests do not cover the packaged application. Use the native checks for changes to startup, IPC, the interface, or real mpv behavior.
-- Native UI checks open real windows. The startup smoke test uses `--quiet` to keep its window hidden. Rebuild with the embedded-asset command before running either check.
+- Native UI checks open real windows. Use silent fixtures and keep `ao=null` in the isolated mpv configuration for `scripts/verify-subtitles.ts`. The startup smoke test uses `--quiet` to keep its window hidden. Rebuild with the embedded-asset command before running either check.
 
 ## Checks
 

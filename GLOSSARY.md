@@ -103,5 +103,5 @@ A state in which the playback controls are locked so that stray input cannot cha
 _Avoid_: Fullscreen, theatre mode
 
 **Subtitle Appearance**:
-A person's chosen font, size, colours, outline, and vertical position for subtitles, applied to all **Media**.
+A person's chosen font, size, colours, outline, and vertical position for subtitles, applied to all **Media**. Subtitles use a soft shadow when the outline is off.
 _Avoid_: Subtitle style, theme
