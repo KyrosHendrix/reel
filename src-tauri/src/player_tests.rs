@@ -479,6 +479,27 @@ fn invalid_legacy_appearance_falls_back_and_valid_settings_reapply_after_load() 
 }
 
 #[test]
+fn retired_subtitle_font_falls_back_without_discarding_saved_appearance() {
+    let mut p = player();
+    let saved = json!({"font":"Consolas", "size":60.0, "outlineSize":3.0});
+    p.migrate(LegacyPreferences {
+        subtitle_appearance: Some(saved.to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    write_json(&p.preferences_path, &json!({"subtitleAppearance": saved})).unwrap();
+    let reopened = Player::new(RecordingMpv::default(), p.preferences_path.clone());
+    let expected = SubtitleAppearance {
+        size: 60.0,
+        outline_size: 3.0,
+        ..Default::default()
+    };
+    assert_eq!(p.view().preferences.subtitle_appearance, expected);
+    assert_eq!(reopened.view().preferences.subtitle_appearance, expected);
+    std::fs::remove_dir_all(p.preferences_path.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn commands_fail_without_claiming_the_preference_was_applied() {
     let mut p = player();
     p.transport.fail = Some("set_property".into());

@@ -16,20 +16,23 @@ pub struct SubtitleAppearance {
 impl Default for SubtitleAppearance {
     fn default() -> Self {
         Self {
-            font: "Segoe UI Semibold".into(),
+            font: Self::ARIAL_BOLD.into(),
             size: 42.0,
             color: "#FFFFFF".into(),
             outline_color: "#000000".into(),
-            outline_size: 2.0,
+            outline_size: 0.0,
             position: 100.0,
         }
     }
 }
 
 impl SubtitleAppearance {
+    const ARIAL_BOLD: &str = "Arial Bold";
+    pub const FONTS: [&str; 3] = [Self::ARIAL_BOLD, "Segoe UI Semibold", "Arial"];
+
     pub fn valid(&self) -> bool {
         let colors = ["#FFFFFF", "#FFE066", "#A3E635", "#000000"];
-        ["Segoe UI Semibold", "Arial", "Consolas"].contains(&self.font.as_str())
+        Self::FONTS.contains(&self.font.as_str())
             && colors.contains(&self.color.as_str())
             && colors.contains(&self.outline_color.as_str())
             && (18.0..=72.0).contains(&self.size)
@@ -37,13 +40,23 @@ impl SubtitleAppearance {
             && (0.0..=100.0).contains(&self.position)
     }
 
-    pub fn properties(&self) -> [(&'static str, Value); 6] {
+    pub fn properties(&self) -> [(&'static str, Value); 9] {
+        let bold = self.font == Self::ARIAL_BOLD;
+        let family = if bold { "Arial" } else { &self.font };
+        let (outline_color, outline_size, shadow_offset, blur) = if self.outline_size == 0.0 {
+            ("#00000000", 1.0, 2.0, 2.5)
+        } else {
+            (self.outline_color.as_str(), self.outline_size, 0.0, 0.0)
+        };
         [
-            ("sub-font", json!(self.font)),
+            ("sub-font", json!(family)),
+            ("sub-bold", json!(bold)),
             ("sub-font-size", json!(self.size)),
             ("sub-color", json!(self.color)),
-            ("sub-border-color", json!(self.outline_color)),
-            ("sub-border-size", json!(self.outline_size)),
+            ("sub-border-color", json!(outline_color)),
+            ("sub-border-size", json!(outline_size)),
+            ("sub-shadow-offset", json!(shadow_offset)),
+            ("sub-blur", json!(blur)),
             ("sub-pos", json!(self.position)),
         ]
     }
