@@ -78,6 +78,8 @@ The [glossary](GLOSSARY.md) defines the project's domain terms. [Decision record
 
 Press `?` in Reel to see the keyboard shortcuts.
 
+SRT subtitles default to Arial Bold with a soft shadow. Reel keeps italics where the subtitle file marks them. Open **Subtitles and audio → Appearance…** to change the font or set **Outline** to `0` for the shadow without changing your other settings.
+
 Reel stores preferences in `%APPDATA%\app.reel.player\preferences.json`. mpv configuration and resume positions remain in `%APPDATA%\app.reel.player\mpv`. Put `mpv.conf` in that directory to change rendering options. Existing native preferences take precedence over the one-time import of older webview preferences. Beside the preferences, `queue.json` holds the saved queue, `playlists.json` the named playlists, `intro-ranges.json` the saved intros, `markers.json` detected intros and credits, including ignored intros, and `intro-prints.json` the learned intros: audio fingerprints, at most two for each series and season.
 
 ## Intro detection

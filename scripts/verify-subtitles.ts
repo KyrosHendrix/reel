@@ -46,6 +46,10 @@ const verifyPlayerFeatures = process.argv.includes("--player-features");
 const output = path.join(root, verifyPlayerFeatures ? "src-tauri/target/player-feature-proof" : "src-tauri/target/subtitle-proof");
 await mkdir(output, { recursive: true });
 const profile = await mkdtemp(path.join(output, "profile-"));
+const nativeConfig = path.join(profile, "native");
+const mpvConfig = path.join(nativeConfig, "mpv");
+await mkdir(mpvConfig, { recursive: true });
+await writeFile(path.join(mpvConfig, "mpv.conf"), "ao=null\n");
 const executable = path.resolve(
   process.argv[2] ?? path.join(root, "src-tauri/target/debug/reel.exe"),
 );
@@ -67,7 +71,7 @@ const generated = spawnSync(
     verifyPlayerFeatures ? "testsrc2=s=320x180:r=10:d=130" : "color=c=0x18344e:s=1280x720:r=25:d=12",
     "-i",
     srt,
-    ...(verifyPlayerFeatures ? ["-f", "lavfi", "-i", "sine=f=440:d=130", "-map", "2:a", "-c:a", "aac"] : []),
+    ...(verifyPlayerFeatures ? ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=130", "-map", "2:a", "-c:a", "aac"] : []),
     "-map",
     "0:v",
     "-map",
@@ -162,7 +166,7 @@ async function launch(paths = [media], expected = paths[0]) {
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
       WEBVIEW2_USER_DATA_FOLDER: profile,
       APPDATA: path.join(profile, "roaming"),
-      REEL_CONFIG_DIR: path.join(profile, "native"),
+      REEL_CONFIG_DIR: nativeConfig,
     },
   });
   app.on("error", (error) => {
@@ -458,6 +462,8 @@ async function verifyFeatures() {
     const property = async (name: string, expected: unknown) => {
       await until(async () => (await mpv("get_property", name)) === expected, `${name} = ${expected}`);
     };
+    await property("current-ao", "null");
+    pass("Native UI checks use no speaker output");
     await click(trackMenu);
     const offset = (label: string, value: string) => until(
       () => evaluate(`document.querySelector('output[aria-label="${label}"]')?.textContent === ${JSON.stringify(value)}`),
@@ -717,28 +723,55 @@ if (verifyPlayerFeatures) {
     status: "PASS",
     tracks,
   });
+  const usesDefaultFont = async (get: typeof mpv) =>
+    (await get("get_property", "sub-font")) === "Arial" &&
+    (await get("get_property", "sub-bold")) === true &&
+    (await get("get_property", "sub-italic")) === false;
+  const usesSoftShadow = async (get: typeof mpv) =>
+    (await get("get_property", "sub-border-color")) === "#00000000" &&
+    Number(await get("get_property", "sub-shadow-offset")) > 0 &&
+    Number(await get("get_property", "sub-blur")) > 0;
   await until(
-    async () => (await mpv("get_property", "sub-font-size")) === 42,
-    "default subtitle size",
+    async () => (await usesDefaultFont(mpv)) && (await usesSoftShadow(mpv)) && (await mpv("get_property", "sub-font-size")) === 42,
+    "default Arial Bold renders embedded SRT with a soft shadow",
   );
-  await mpv("screenshot-to-file", path.join(output, "before.png"), "subtitles");
   await session.appearance();
+  assert.equal(await evaluate('document.querySelector("#subtitle-font-value")?.textContent'), "Arial Bold");
+  results.push({ check: "Arial Bold with a soft shadow is the default in Reel and mpv", status: "PASS" });
+  const outlineSlider = '[role=slider][aria-label="Outline thickness"]';
+  for (let step = 0; step < 4; step++) await key(outlineSlider, "ArrowRight", 39);
+  await until(
+    async () => (await mpv("get_property", "sub-border-size")) === 2 &&
+      (await mpv("get_property", "sub-shadow-offset")) === 0,
+    "hard outline for the comparison",
+  );
+  await mpv("screenshot-to-file", path.join(output, "hard-outline.png"), "subtitles");
+  await key(outlineSlider, "Home", 36);
+  await until(() => usesSoftShadow(mpv), "soft shadow restored for the comparison");
+  await mpv("screenshot-to-file", path.join(output, "before.png"), "subtitles");
   await session.screenshot("popover-open.png");
   await click(
     'button[aria-labelledby="subtitle-font-label subtitle-font-value"]',
   );
   await session.screenshot("font-open.png");
-  await click('[role="menuitemradio"]', "Consolas");
+  assert.deepEqual(
+    await evaluate('Array.from(document.querySelectorAll("#font-menu button"), button => button.textContent)'),
+    ["Arial Bold", "Segoe UI Semibold", "Arial"],
+  );
+  await click('[role="menuitemradio"]', "Segoe UI Semibold");
   await key('[role=slider][aria-label="Text size"]', "End", 35);
-  await key('[role=slider][aria-label="Outline thickness"]', "End", 35);
+  await key(outlineSlider, "End", 35);
   await key('[role=slider][aria-label="Vertical position"]', "Home", 36);
   for (let i = 0; i < 7; i++)
     await key('[role=slider][aria-label="Vertical position"]', "PageUp", 33);
   await click('button[aria-label="Text color: Yellow"]');
   await click('button[aria-label="Outline color: Black"]');
   const expected = {
-    "sub-font": "Consolas",
+    "sub-font": "Segoe UI Semibold",
+    "sub-bold": false,
     "sub-font-size": 72,
+    "sub-shadow-offset": 0,
+    "sub-blur": 0,
     "sub-color": "#FFE066",
     "sub-border-size": 6,
     "sub-border-color": "#000000",
@@ -758,7 +791,7 @@ if (verifyPlayerFeatures) {
   }
   results.push({
     check:
-      "all six settings reach the native mpv process through UI interaction",
+      "all appearance settings reach the native mpv process through UI interaction",
     status: "PASS",
     actual,
   });
@@ -813,8 +846,10 @@ if (verifyPlayerFeatures) {
   const restarted = await launch();
   session = restarted;
   await until(
-    async () => (await restarted.mpv("get_property", "sub-font-size")) === 72,
-    "saved size restored after process restart",
+    async () =>
+      (await restarted.mpv("get_property", "sub-font")) === "Segoe UI Semibold" &&
+      (await restarted.mpv("get_property", "sub-font-size")) === 72,
+    "saved font and size restored after process restart",
   );
   await until(
     async () => (await restarted.mpv("get_property", "sub-pos")) === 70,
@@ -835,6 +870,8 @@ if (verifyPlayerFeatures) {
   await restarted.click('button[aria-label="Reset to defaults"]');
   await until(
     async () =>
+      (await usesDefaultFont(restarted.mpv)) &&
+      (await usesSoftShadow(restarted.mpv)) &&
       (await restarted.mpv("get_property", "sub-font-size")) === 42 &&
       (await restarted.mpv("get_property", "sub-pos")) === 100,
     "reset reaches mpv",
@@ -929,8 +966,10 @@ if (verifyPlayerFeatures) {
       ),
     "external SRT renders",
   );
+  assert.ok(await usesDefaultFont(restarted.mpv));
+  assert.ok(await usesSoftShadow(restarted.mpv));
   results.push({
-    check: "standalone SRT loads and renders with appearance settings active",
+    check: "standalone SRT loads and renders with Arial Bold and a soft shadow",
     status: "PASS",
   });
   const pixels = (name: string) => {
@@ -950,22 +989,36 @@ if (verifyPlayerFeatures) {
       { maxBuffer: 8 * 1024 * 1024, windowsHide: true },
     );
     assert.equal(decoded.status, 0);
-    let count = 0,
+    const [backgroundR, backgroundG, backgroundB] = decoded.stdout;
+    let count = 0, nearBlack = 0, darkened = 0, white = 0,
       top = 720,
       bottom = 0;
     for (let i = 0; i < decoded.stdout.length; i += 3) {
       const [r, g, b] = decoded.stdout.subarray(i, i + 3);
-      if (r > 160 && g > 140 && (name === "before.png" ? b > 140 : b < 140)) {
+      if (Math.max(r, g, b) <= 5) nearBlack++;
+      if (r < backgroundR && g < backgroundG && b < backgroundB) darkened++;
+      if (Math.min(r, g, b) >= 245) white++;
+      if (r > 160 && g > 140 && (name === "after.png" ? b < 140 : b > 140)) {
         count++;
         const y = Math.floor(i / 3 / 1280);
         top = Math.min(top, y);
         bottom = Math.max(bottom, y);
       }
     }
-    return { count, top, bottom, height: bottom - top + 1 };
+    return { count, top, bottom, height: bottom - top + 1, nearBlack, darkened, white };
   };
   const before = pixels("before.png"),
+    hardOutline = pixels("hard-outline.png"),
     after = pixels("after.png");
+  assert.ok(hardOutline.nearBlack > 100 && before.nearBlack === 0, "the default shadow removes the nearly black stroke");
+  assert.ok(before.darkened > 100, "the shadow still darkens pixels around the text");
+  assert.ok(before.white >= hardOutline.white * 0.95, "the white glyphs stay sharp");
+  results.push({
+    check: "the same frame shows a shadow without a hard stroke or blurred white glyphs",
+    status: "PASS",
+    hardOutline,
+    softShadow: before,
+  });
   assert.ok(
     before.count > 100 && after.count > 100,
     "screenshots contain white baseline and yellow customized glyphs",
