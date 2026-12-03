@@ -1483,7 +1483,7 @@ impl App {
                         <button id="font-trigger" class="secondary" aria-labelledby="subtitle-font-label subtitle-font-value" aria-haspopup="menu" aria-expanded={self.font_menu.to_string()} onclick={ctx.link().callback(|_| Msg::FontMenu)}><span id="subtitle-font-value">{&value.font}</span></button>
                         if self.font_menu {
                             <div id="font-menu" class="glass menu" role="menu" aria-label="Subtitle font">
-                                {for ["Segoe UI Semibold", "Arial", "Consolas"].iter().map(|&font| {
+                                {for SubtitleAppearance::FONTS.into_iter().map(|font| {
                                     let mut next = value.clone(); next.font = font.into();
                                     let link = ctx.link().clone();
                                     html! { <button role="menuitemradio" aria-checked={(value.font == font).to_string()} onclick={Callback::from(move |_| {
@@ -1504,7 +1504,7 @@ impl App {
                                 Msg::Action(Action::SetSubtitleAppearance { value: next })
                             });
                             html! { <div class="field numeric"><span class="muted">{label}</span>
-                                <Slider label={accessible} value={current} {min} {max} {step} {oninput} text={format!("{current} {}", if key == "position" { "percent, 100 is bottom" } else { "scaled pixels" })}/>
+                                <Slider label={accessible} value={current} {min} {max} {step} {oninput} text={if key == "outline" && current == 0.0 { "Soft shadow, no outline".into() } else { format!("{current} {}", if key == "position" { "percent, 100 is bottom" } else { "scaled pixels" }) }}/>
                                 <output class="muted">{format!("{current}{}", if key == "position" { "%" } else { "" })}</output>
                             </div> }
                         })}
