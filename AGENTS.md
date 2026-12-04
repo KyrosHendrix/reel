@@ -29,13 +29,14 @@
 - Keep the command and event pipes separate. Reads and writes on one pipe block each other.
 - Pass every mpv process Reel spawns to `job::kill_with_reel`, so mpv cannot outlive a Reel that was killed or crashed.
 - Increase `Player`'s revision for every change the interface must show. The interface drops snapshots whose revision is not newer.
-- `time-pos` and `demuxer-cache-time` changes go out as `player-progress`, which applies only on top of the matching full snapshot. Other changes need `player-state`.
+- `time-pos` and `demuxer-cache-time` changes go out as `player-progress`, at most every 200 ms, which applies only on top of the matching full snapshot. Other changes need `player-state`.
 - Coalesce only consecutive previews. `coalesce_seek_previews` and `replaces_preview` must never cross an exact seek or an unrelated action.
 
 ## Adding actions and mpv properties
 
 - Add an action to `Action` in `crates/reel-model/src/lib.rs`, then handle it in `Player::dispatch`. `dispatch` ends in `_ => {}`, so a missing arm compiles and silently does nothing. Add a test that proves the arm runs.
 - An action that needs a native dialog is resolved in `player_action` before it reaches the worker.
+- Space and Enter activate a focused button, and a focused slider keeps its keys, only after Tab navigation. After a pointer press, every shortcut applies, so focus a mouse action leaves behind cannot swallow a shortcut.
 - A new keyboard shortcut goes in `shortcut` in `ui/src/lib.rs`, in the list in `help_view`, and in the `shortcuts_cover_playback_without_ctrl_leaking` test.
 - To read a new mpv property, add it to `OBSERVED`, add a `PlayerState` field and its default, and add an arm to `PlayerState::apply`. `apply` also ignores unknown names.
 - `PlayerState` serializes in kebab-case. In `apply`, turn a null or invalid mpv value into a safe default.
