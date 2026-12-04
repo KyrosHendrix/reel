@@ -54,16 +54,22 @@ cargo tauri build --debug --no-bundle --ci --config src-tauri/tauri.conf.json
 
 The smoke test launches Reel with `--quiet`, which keeps the window and startup error dialogs hidden for automation.
 
-Two TypeScript scripts remain as optional developer tools, not application code. To run the native UI verification, install Node.js 22.18 or newer and its single development dependency:
+The native developer tools live in the `crates/reel-verify` Rust project and are not part of the application. To run the native UI verification:
 
 ```powershell
-npm ci
-node scripts/verify-subtitles.ts src-tauri/target/debug/reel.exe
+cargo run --manifest-path crates/reel-verify/Cargo.toml --bin verify-subtitles -- src-tauri/target/debug/reel.exe
+cargo run --manifest-path crates/reel-verify/Cargo.toml --bin verify-subtitles -- src-tauri/target/debug/reel.exe --player-features
 ```
 
-The script requires `ffmpeg` on PATH. It drives the running WebView2 interface, checks the actual mpv process, restarts the app to check persistence, and saves screenshots and results under `src-tauri/target/subtitle-proof`. It covers subtitle editing, queue operations, sliders, shortcuts, keyboard menus, window controls, file-drop events, stale snapshots, compact layout, and auto-hide.
+The check requires `ffmpeg` on PATH. It drives the running WebView2 interface, checks the actual mpv process, restarts the app to check persistence, and saves screenshots and results under `src-tauri/target/subtitle-proof`, or `src-tauri/target/player-feature-proof` with `--player-features`. It covers subtitle editing, queue operations, sliders, shortcuts, keyboard menus, window controls, file-drop events, stale snapshots, compact layout, and auto-hide.
 
-The optional `scripts/benchmark-startup.ts` compares two saved executables. Its usage is documented in the script. The [previous player-core measurements](docs/rust-player-verification.md) describe an older React-based release, not this interface migration. The [Rust interface benchmark](docs/rust-ui-benchmark.md) found no measurable end-to-end change in the tested startup and queue paths.
+The `benchmark-startup` binary in the same project compares two saved executables:
+
+```powershell
+cargo run --release --manifest-path crates/reel-verify/Cargo.toml --bin benchmark-startup -- baseline.exe candidate.exe output-directory [runs] [startup|ui|queue] [profile]
+```
+
+The [previous player-core measurements](docs/rust-player-verification.md) describe an older React-based release, not this interface migration. The [Rust interface benchmark](docs/rust-ui-benchmark.md) found no measurable end-to-end change in the tested startup and queue paths. Both ran the earlier TypeScript versions of these tools.
 
 ## Code and data
 
