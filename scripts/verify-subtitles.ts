@@ -283,8 +283,11 @@ async function launch(paths = [media], expected = paths[0]) {
       await delay(100);
     }
     async function key(selector: string, key: string, code: number) {
+      for (const type of ["keyDown", "keyUp"]) {
+        await cdp({ method: "Input.dispatchKeyEvent", params: { type, key: "Tab", windowsVirtualKeyCode: 9 } });
+      }
       await evaluate(
-        `document.querySelector(${JSON.stringify(selector)}).focus()`,
+        `document.activeElement?.blur(); document.querySelector(${JSON.stringify(selector)}).focus()`,
       );
       for (const type of ["keyDown", "keyUp"]) {
         await cdp({
@@ -1225,10 +1228,26 @@ if (verifyPlayerFeatures) {
   await ui.click("#center-play button");
   await until(async () => (await ui.mpv("get_property", "pause")) === false, "center play button resumes playback");
   await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:120,y:220}});
-  for (const type of ["keyDown", "keyUp"]) {
-    await ui.cdp({method:"Input.dispatchKeyEvent",params:{type,key:" ",windowsVirtualKeyCode:32,...(type === "keyDown" ? {text:" "} : {})}});
+  for (const paused of [true, false, true, false]) {
+    for (const type of ["keyDown", "keyUp"]) {
+      await ui.cdp({method:"Input.dispatchKeyEvent",params:{type,key:" ",windowsVirtualKeyCode:32,...(type === "keyDown" ? {text:" "} : {})}});
+    }
+    await until(async () => (await ui.mpv("get_property", "pause")) === paused, `Space ${paused ? "pauses" : "resumes"} after mouse-resuming at center`);
   }
-  assert.equal(await ui.mpv("get_property", "pause"), false, "Space after mouse-resuming at center must not pause");
+  const remaining = 'button[aria-label="Toggle remaining time"]';
+  const remainingText = () => ui.evaluate(`document.querySelector(${JSON.stringify(remaining)}).textContent.startsWith("-")`);
+  await ui.click(remaining);
+  const shownRemaining = await remainingText();
+  for (const paused of [true, false]) {
+    for (const type of ["keyDown", "keyUp"]) {
+      await ui.cdp({method:"Input.dispatchKeyEvent",params:{type,key:" ",windowsVirtualKeyCode:32,...(type === "keyDown" ? {text:" "} : {})}});
+    }
+    await until(async () => (await ui.mpv("get_property", "pause")) === paused, `Space ${paused ? "pauses" : "resumes"} while a clicked button keeps focus`);
+  }
+  assert.equal(await remainingText(), shownRemaining, "Space must not press a button focused by a click");
+  await ui.click(remaining);
+  await ui.evaluate('document.activeElement?.blur()');
+  await ui.cdp({method:"Input.dispatchMouseEvent",params:{type:"mouseMoved",x:120,y:220}});
   for (const type of ["keyDown", "keyUp"]) {
     await ui.cdp({method:"Input.dispatchKeyEvent",params:{type,key:"m",windowsVirtualKeyCode:77,...(type === "keyDown" ? {text:"m"} : {})}});
   }

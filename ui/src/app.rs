@@ -19,7 +19,7 @@ use reel_ui::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{
@@ -106,6 +106,7 @@ pub struct App {
     help: bool,
     help_ref: NodeRef,
     focus_after_render: Option<String>,
+    pointer: Rc<Cell<bool>>,
     fullscreen: bool,
     pinned: bool,
     dropping: bool,
@@ -327,6 +328,7 @@ impl App {
             return;
         }
         if key == "Tab" {
+            self.pointer.set(false);
             self.wake();
             return;
         }
@@ -388,23 +390,24 @@ impl App {
                 return;
             }
         }
+        let pointer = self.pointer.get();
         if self.help
             || self.panel.is_some()
             || within(
                 target.as_ref(),
-                "input, textarea, select, [contenteditable=true], [role=dialog]",
+                "input:not([type=range]), textarea, select, [contenteditable=true], [role=dialog]",
             )
+            || (!pointer && within(target.as_ref(), "input[type=range]"))
         {
             return;
         }
-        if (key == " " || key == "Enter") && within(target.as_ref(), "button") {
+        if !pointer && (key == " " || key == "Enter") && within(target.as_ref(), "button") {
             return;
         }
         if let Some(action) = shortcut(&key, event.ctrl_key()) {
             event.prevent_default();
             self.wake();
             match action {
-                Shortcut::Player(Action::TogglePause) if !self.view.state.pause => {}
                 Shortcut::Player(action) => {
                     self.send(ctx, action);
                 }
@@ -545,6 +548,14 @@ impl Component for App {
                 }
             },
         ));
+        let pointer = Rc::new(Cell::new(false));
+        let pointer_down = pointer.clone();
+        listeners.push(EventListener::new_with_options(
+            &doc,
+            "pointerdown",
+            EventListenerOptions::run_in_capture_phase(),
+            move |_| pointer_down.set(true),
+        ));
         let link = ctx.link().clone();
         listeners.push(EventListener::new(&doc, "paste", move |e| {
             if let Some(e) = e.dyn_ref::<ClipboardEvent>() {
@@ -587,6 +598,7 @@ impl Component for App {
             help: false,
             help_ref: NodeRef::default(),
             focus_after_render: None,
+            pointer,
             fullscreen: false,
             pinned: false,
             dropping: false,
@@ -678,7 +690,12 @@ impl Component for App {
                 }
                 return render;
             }
-            Msg::Key(event) => self.key(ctx, event),
+            Msg::Key(event) => {
+                self.key(ctx, event);
+                if self.focus_after_render.is_some() {
+                    self.pointer.set(false);
+                }
+            }
             Msg::Paste(event) => {
                 if !within(
                     target_element(&event).as_ref(),
@@ -1529,7 +1546,7 @@ impl App {
 
     fn help_view(&self, ctx: &Context<Self>) -> Html {
         let shortcuts = [
-            ("Resume playback", "Space / K"),
+            ("Play or pause", "Space / K"),
             ("Seek 5 seconds", "← / →"),
             ("Seek 10 seconds", "J / L"),
             ("Jump to 0–90%", "0–9"),

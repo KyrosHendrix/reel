@@ -224,6 +224,8 @@ fn run_player(
     let mut state_revision = player.revision();
     let mut save_failed = false;
     let mut analyzed_path = None;
+    let mut progress_due = false;
+    let mut last_progress = Instant::now();
     let mut save_preferences = |player: &mut Player<Conn>| match player.save() {
         Ok(()) => save_failed = false,
         Err(error) if !save_failed => {
@@ -301,7 +303,7 @@ fn run_player(
                 }
                 if player.revision() != previous {
                     if progress_only {
-                        let _ = app.emit("player-progress", player.progress(state_revision));
+                        progress_due = true;
                     } else {
                         state_revision = player.revision();
                         let _ = app.emit("player-state", player.view());
@@ -335,6 +337,11 @@ fn run_player(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if progress_due && last_progress.elapsed() >= Duration::from_millis(200) {
+            progress_due = false;
+            last_progress = Instant::now();
+            let _ = app.emit("player-progress", player.progress(state_revision));
         }
         let intro_changed = std::mem::take(&mut player.intro_changed);
         if intro_changed || player.state.path != analyzed_path {
