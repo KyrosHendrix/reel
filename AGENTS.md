@@ -4,7 +4,7 @@
 - Day-to-day work lands on `dev`. `main` is the GitHub default branch and trails it.
 - There is no CI. The checks under Checks run only when you run them.
 - `README.md` owns build, run, and user data instructions. `docs/rust-player.md` owns the interface contract and playback ownership. `GLOSSARY.md` owns domain terms, and `docs/adr/` owns decisions.
-- The migration, verification, and benchmark records in `docs/` and their `.tsv` logs are history. Do not rewrite past results to match current code. `docs/spec/` is ignored by Git and describes planned work, not current behavior.
+- `docs/records/` and `docs/spec/` are ignored by Git and exist only on the owner's machine. Do not link to either from tracked files. `docs/records/` holds past migration, benchmark, and experiment logs; do not rewrite their results to match current code. `docs/spec/` describes planned work, not current behavior.
 - Use the terms in `GLOSSARY.md` for new names, tests, interface text, and documentation. Existing identifiers and interface text may predate it, such as mpv's `playlist` for the Queue. Rename them only when the task asks. Update the glossary when a domain term is added or changes meaning.
 - Read the relevant ADRs before changing the interface stack or playback ownership. Do not reverse a recorded decision without saying so.
 - Bump Reel's application version when shipping an update. Keep `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and the `reel` package entry in `src-tauri/Cargo.lock` in sync.
