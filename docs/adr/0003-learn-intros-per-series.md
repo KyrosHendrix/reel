@@ -8,4 +8,6 @@ Intro detection needed a Comparison Episode in the same folder, so an Episode al
 - Reading one file alone, from black frames and gaps in subtitles. It found the intro in all three local Episodes, but the rule was written after looking at all three, needs text subtitles and a video decode, and had only one film with subtitles as evidence against wrong prompts. A wrong Skip Prompt is worse than a missing one.
 - Online intro databases. They need network access and a series identifier that Reel can only look up by sending the series name from the file name. None documents how to match a particular Release beyond its duration, and for the local files they disagreed with each other, in one case marking the recap as the intro.
 
-The [experiment record](../intro-detection-experiments.md) has the measurements and what they do not cover.
+## Evidence
+
+On a held-out pair of Episodes from one series, a Saved Intro from either Episode found the other's intro within 0.3 seconds of hand-labelled boundaries. Learned Intros matched nothing in other series, in 96 searches of film audio, or in 216 generated searches across series. They missed 3 of 40 generated searches that held the same theme. No real series without an intro, changed intro audio, new season, or second Release was available to test.

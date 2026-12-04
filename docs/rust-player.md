@@ -1,6 +1,6 @@
 # Rust player ownership
 
-Rust owns both Reel's interface and playback policy. The UI runs as Yew WebAssembly inside Tauri; the native player worker controls mpv. See the [interface migration record](rust-ui-migration.md) for the choice to keep the transparent webview. Domain terms are defined in the [glossary](../GLOSSARY.md). The ownership decision is recorded in [ADR 0002](adr/0002-single-player-worker.md).
+Rust owns both Reel's interface and playback policy. The UI runs as Yew WebAssembly inside Tauri; the native player worker controls mpv. [ADR 0001](adr/0001-rust-interface-in-transparent-webview.md) records the choice to keep the transparent webview. Domain terms are defined in the [glossary](../GLOSSARY.md). The ownership decision is recorded in [ADR 0002](adr/0002-single-player-worker.md).
 
 ## Caller contract
 

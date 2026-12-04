@@ -69,8 +69,6 @@ The `benchmark-startup` binary in the same project compares two saved executable
 cargo run --release --manifest-path crates/reel-verify/Cargo.toml --bin benchmark-startup -- baseline.exe candidate.exe output-directory [runs] [startup|ui|queue] [profile]
 ```
 
-The [previous player-core measurements](docs/rust-player-verification.md) describe an older React-based release, not this interface migration. The [Rust interface benchmark](docs/rust-ui-benchmark.md) found no measurable end-to-end change in the tested startup and queue paths. Both ran the earlier TypeScript versions of these tools.
-
 ## Code and data
 
 The [glossary](GLOSSARY.md) defines the project's domain terms. [Decision records](docs/adr) explain the choices behind the [Rust interface in a webview](docs/adr/0001-rust-interface-in-transparent-webview.md) and the [single player worker](docs/adr/0002-single-player-worker.md).
@@ -92,4 +90,4 @@ Reel stores preferences in `%APPDATA%\app.reel.player\preferences.json`. mpv con
 
 Reel finds an intro by matching audio, entirely on your computer. It compares an episode with other episodes of the same season in its folder. When that finds nothing, it looks for an intro it has already learned for the series, from an earlier detection or from an intro you marked. So the first episode Reel ever sees of a series, alone in its folder, has no detected intro. Mark its start and end under Video adjustments, Intro timing, and Reel can find the same opening in other episodes. The same menu says why a file has no intro.
 
-Native tests use `REEL_CONFIG_DIR` and a separate WebView2 profile to avoid changing your application data. The [interface migration record](docs/rust-ui-migration.md) describes the design and verification limits.
+Native tests use `REEL_CONFIG_DIR` and a separate WebView2 profile to avoid changing your application data.
