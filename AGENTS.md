@@ -1,6 +1,6 @@
 - Reel is a Windows-only media player: a Yew (WebAssembly) interface in a transparent Tauri 2 webview over an external mpv process driven through a named pipe.
 - `crates/reel-model` is shared by `src-tauri` (package `reel`) and `ui` (package `reel-ui`). Keep it free of dependencies on either, and keep those two independent of each other.
-- The three crates are separate Cargo projects with no workspace. Pass `--manifest-path` from the repository root.
+- The four crates are separate Cargo projects with no workspace. Pass `--manifest-path` from the repository root. `crates/reel-verify` holds the native developer tools and depends on none of the others.
 - Day-to-day work lands on `dev`. `main` is the GitHub default branch and trails it.
 - There is no CI. The checks under Checks run only when you run them.
 - `README.md` owns build, run, and user data instructions. `docs/rust-player.md` owns the interface contract and playback ownership. `GLOSSARY.md` owns domain terms, and `docs/adr/` owns decisions.
@@ -18,9 +18,9 @@
 
 ## Source language
 
-- Write application code in Rust. `scripts/check-rust.ps1` fails on any `.ts` or `.tsx` file under `ui/`, when Rust is not the majority of the source bytes it counts, or when the release build stops starting with `trunk build` or invokes npm, Vite, or `tsc`.
+- Write application code in Rust. `scripts/check-rust.ps1` fails on any `.ts` or `.tsx` file in the repository, when Rust is not the majority of the source bytes it counts, or when the release build stops starting with `trunk build` or invokes npm, Vite, or `tsc`.
 - In application code, keep JavaScript that calls `window.__TAURI__` in the inline binding in `ui/src/bridge.rs`.
-- `package.json` serves only the developer scripts in `scripts/`. The application build must not depend on Node.js.
+- Write developer tools that drive the native app in Rust, as binaries in `crates/reel-verify`. Neither the application build nor the native checks depend on Node.js.
 
 ## Playback worker
 
@@ -29,13 +29,14 @@
 - Keep the command and event pipes separate. Reads and writes on one pipe block each other.
 - Pass every mpv process Reel spawns to `job::kill_with_reel`, so mpv cannot outlive a Reel that was killed or crashed.
 - Increase `Player`'s revision for every change the interface must show. The interface drops snapshots whose revision is not newer.
-- `time-pos` and `demuxer-cache-time` changes go out as `player-progress`, which applies only on top of the matching full snapshot. Other changes need `player-state`.
+- `time-pos` and `demuxer-cache-time` changes go out as `player-progress`, at most every 200 ms, which applies only on top of the matching full snapshot. Other changes need `player-state`.
 - Coalesce only consecutive previews. `coalesce_seek_previews` and `replaces_preview` must never cross an exact seek or an unrelated action.
 
 ## Adding actions and mpv properties
 
 - Add an action to `Action` in `crates/reel-model/src/lib.rs`, then handle it in `Player::dispatch`. `dispatch` ends in `_ => {}`, so a missing arm compiles and silently does nothing. Add a test that proves the arm runs.
 - An action that needs a native dialog is resolved in `player_action` before it reaches the worker.
+- Space and Enter activate a focused button, and a focused slider keeps its keys, only after Tab navigation. After a pointer press, every shortcut applies, so focus a mouse action leaves behind cannot swallow a shortcut.
 - A new keyboard shortcut goes in `shortcut` in `ui/src/lib.rs`, in the list in `help_view`, and in the `shortcuts_cover_playback_without_ctrl_leaking` test.
 - To read a new mpv property, add it to `OBSERVED`, add a `PlayerState` field and its default, and add an arm to `PlayerState::apply`. `apply` also ignores unknown names.
 - `PlayerState` serializes in kebab-case. In `apply`, turn a null or invalid mpv value into a safe default.
@@ -64,7 +65,7 @@
 - A new Tauri window method needs its permission in `src-tauri/capabilities/default.json`.
 - A new `Icon` name needs a path in `ui/src/widgets.rs`. An unknown name renders an empty icon without an error.
 - Do not re-render when nothing visible changed. Pointer movement over visible controls returns `false` through `PointerWake`.
-- `scripts/verify-subtitles.ts` and `scripts/check-cinema.js` find elements by ID, class, label, and text. Update them with the markup they check.
+- `crates/reel-verify/src/bin/verify-subtitles/` and `scripts/check-cinema.js` find elements by ID, class, label, and text. Update them with the markup they check. `check-cinema.js` is evaluated inside the page, so it stays JavaScript.
 
 ## Style
 
@@ -95,7 +96,7 @@ write_json(&path, &self.intro_ranges)?;
 - `reel-model` has no tests. Running `cargo test` on it creates an untracked `Cargo.lock`.
 - `real_episode_markers` is ignored by default. To run it, set `REEL_MPV` and `REEL_MARKER_SAMPLE`.
 - Rust tests do not cover the packaged application. Use the native checks for changes to startup, IPC, the interface, or real mpv behavior.
-- Native UI checks open real windows. Use silent fixtures and keep `ao=null` in the isolated mpv configuration for `scripts/verify-subtitles.ts`. The startup smoke test uses `--quiet` to keep its window hidden. Rebuild with the embedded-asset command before running either check.
+- Native UI checks open real windows. Use silent fixtures and keep `ao=null` in the isolated mpv configuration for `verify-subtitles`. The startup smoke test uses `--quiet` to keep its window hidden. Rebuild with the embedded-asset command before running either check. `cargo test` on `src-tauri`, which `check-comments.ps1` also runs, replaces `target/debug/reel.exe` with a dev build that loads `localhost`, so rebuild after it.
 
 ## Checks
 
@@ -105,8 +106,10 @@ Run from the repository root, one at a time and in this order. The `.tests.ps1` 
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 cargo fmt --manifest-path ui/Cargo.toml -- --check
 cargo fmt --manifest-path crates/reel-model/Cargo.toml -- --check
+cargo fmt --manifest-path crates/reel-verify/Cargo.toml -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 cargo clippy --manifest-path ui/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --manifest-path crates/reel-verify/Cargo.toml -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path ui/Cargo.toml --lib
 ./scripts/check-rust.ps1
@@ -117,14 +120,13 @@ cargo test --manifest-path ui/Cargo.toml --lib
 
 - The existing `.rsrc merge failure: multiple non-default manifests` linker warning does not fail the build.
 
-Native checks, after the build. `verify-subtitles.ts` needs `ffmpeg` on `PATH`:
+Native checks, after the build. `verify-subtitles` needs `ffmpeg` on `PATH`:
 
 ```powershell
 cargo tauri build --debug --no-bundle --ci --config src-tauri/tauri.conf.json
 ./scripts/smoke-player.ps1
-npm ci
-node scripts/verify-subtitles.ts src-tauri/target/debug/reel.exe
-node scripts/verify-subtitles.ts src-tauri/target/debug/reel.exe --player-features
+cargo run --manifest-path crates/reel-verify/Cargo.toml --bin verify-subtitles -- src-tauri/target/debug/reel.exe
+cargo run --manifest-path crates/reel-verify/Cargo.toml --bin verify-subtitles -- src-tauri/target/debug/reel.exe --player-features
 ```
 
 When shipping, also build the installer. Building it does not authorize installing it:

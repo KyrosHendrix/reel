@@ -24,6 +24,6 @@ Preferences keep the existing configuration path and JSON shape. The first snaps
 
 ## Verification
 
-Rust tests exercise normalization, resume boundaries, dispatch order, failed commands, preferences, and preview ordering. The native verification script drives the packaged Yew interface and queries the actual mpv process. It also checks saved settings after restart and the rendered subtitle pixels.
+Rust tests exercise normalization, resume boundaries, dispatch order, failed commands, preferences, and preview ordering. The `verify-subtitles` binary in `crates/reel-verify` drives the packaged Yew interface and queries the actual mpv process. It also checks saved settings after restart and the rendered subtitle pixels.
 
-The source-language gate rejects TypeScript under `ui`, a non-Rust source majority, or a release asset build that does not use Trunk. It counts real source files, including the remaining developer scripts, without GitHub language overrides.
+The source-language gate rejects any TypeScript file in the repository, a non-Rust source majority, or a release asset build that does not use Trunk. It counts real source files, including the developer tools, without GitHub language overrides.

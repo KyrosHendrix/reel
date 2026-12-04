@@ -17,8 +17,8 @@ try {
         if ($language) {
             $totals[$language] += (Get-Item -LiteralPath $file).Length
         }
-        if ($file -like 'ui/*' -and [IO.Path]::GetExtension($file) -in '.ts', '.tsx') {
-            throw "TypeScript application source remains: $file"
+        if ([IO.Path]::GetExtension($file) -in '.ts', '.tsx') {
+            throw "TypeScript source remains: $file"
         }
     }
     $all = ($totals.Values | Measure-Object -Sum).Sum
@@ -30,7 +30,7 @@ try {
     if ($config.build.beforeBuildCommand -notmatch '^trunk build' -or $config.build.beforeBuildCommand -match 'npm|vite|tsc') {
         throw 'Release assets must build from Rust with Trunk'
     }
-    Write-Output ('PASS: Rust is {0:N1}% of source bytes; no TypeScript UI; release uses Trunk' -f (100 * $totals['Rust'] / $all))
+    Write-Output ('PASS: Rust is {0:N1}% of source bytes; no TypeScript; release uses Trunk' -f (100 * $totals['Rust'] / $all))
 } finally {
     Pop-Location
 }
