@@ -1,7 +1,6 @@
 src-tauri/target/
 src-tauri/gen/
 src-tauri/mpv/
-node_modules/
 ui/target/
 crates/*/target/
 dist/
