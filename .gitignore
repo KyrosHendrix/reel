@@ -7,3 +7,4 @@ dist/
 /.agents/skills/
 /docs/spec/
 /docs/records/
+/.claude/skills
