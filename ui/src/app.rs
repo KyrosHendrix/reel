@@ -1326,6 +1326,13 @@ impl App {
                         </button>
                     </div>
                 </div>
+                if self.cinema {
+                    <div id="cinema-progress" aria-hidden="true">
+                        <span class="time">{clock(time)}</span>
+                        <div class="cinema-rail" style={format!("--fill:{}%", if duration > 0.0 { (time / duration * 100.0).clamp(0.0, 100.0) } else { 0.0 })}/>
+                        <span class="time">{format!("-{}", clock(duration - time))}</span>
+                    </div>
+                }
             </section>
         }
     }

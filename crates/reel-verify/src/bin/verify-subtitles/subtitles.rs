@@ -742,6 +742,7 @@ pub fn run(f: &Fixture, slot: &mut Option<Session>, results: &mut Vec<Value>) ->
     wait("transient notice clears", || {
         ui.truth(r##"document.querySelector("#osd").textContent === """##)
     })?;
+    ui.mouse(100.0, 200.0)?;
     let cinema = ui.evaluate(&fs::read_to_string(root().join("scripts/check-cinema.js"))?)?;
     ensure!(
         cinema["passed"].as_u64().is_some_and(|passed| passed > 0)
@@ -752,6 +753,43 @@ pub fn run(f: &Fixture, slot: &mut Option<Session>, results: &mut Vec<Value>) ->
         results,
         "Cinema mode is beside Full screen and stays reachable while locked",
         cinema,
+    );
+    let progress_opacity =
+        r##"getComputedStyle(document.querySelector("#cinema-progress")).opacity"##;
+    ui.click("#cinema-toggle", None)?;
+    let lock = ui.evaluate(r##"(() => { const r = document.querySelector("#cinema-toggle").getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()"##)?;
+    ui.mouse(100.0, 200.0)?;
+    wait("cinema progress hidden away from the lock", || {
+        ui.truth(&format!("{progress_opacity} === \"0\""))
+    })?;
+    ui.mouse(num(&lock["x"])?, num(&lock["y"])?)?;
+    wait("cinema progress shows while the lock is hovered", || {
+        ui.truth(&format!("{progress_opacity} === \"1\""))
+    })?;
+    let shown = ui.evaluate(r##"(() => { const p = document.querySelector("#cinema-progress"); const r = p.getBoundingClientRect(); const t = document.querySelector("#cinema-toggle").getBoundingClientRect(); return { text: p.textContent, left: r.left, right: r.right, lockLeft: t.left, clickThrough: getComputedStyle(p).pointerEvents }; })()"##)?;
+    ensure!(
+        num(&shown["right"])? <= num(&shown["lockLeft"])?
+            && num(&shown["left"])? >= 0.0
+            && shown["clickThrough"] == "none"
+            && shown["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(":") && text.contains('-')),
+        "{shown}"
+    );
+    ui.screenshot("cinema-progress.png")?;
+    ui.mouse(100.0, 200.0)?;
+    wait(
+        "cinema progress hides when the pointer leaves the lock",
+        || ui.truth(&format!("{progress_opacity} === \"0\"")),
+    )?;
+    ui.key("#cinema-toggle", "Escape", 27)?;
+    wait("Escape removes the cinema progress", || {
+        ui.truth(r##"!document.querySelector("#cinema-progress")"##)
+    })?;
+    record(
+        results,
+        "Cinema progress shows only while the unlock button is hovered",
+        shown,
     );
     ui.resize(1120.0, 660.0)?;
     ui.evaluate("document.activeElement?.blur()")?;

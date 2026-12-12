@@ -76,7 +76,11 @@ fieldset { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
 [data-cinema] #topbar, [data-cinema] #playback-title, [data-cinema] #controls fieldset { display: none; }
 [data-cinema] #controls { pointer-events: none; }
 [data-cinema] #cinema-toggle { pointer-events: auto; }
-#cinema-toggle[aria-pressed=true] { background: #242427; }
+#cinema-toggle, #cinema-toggle:hover { background: transparent; }
+#cinema-progress { position: absolute; inset: auto 34px 0 0; height: var(--transport-size); display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; pointer-events: none; opacity: 0; transition: opacity 100ms ease-out; }
+#cinema-progress::before { content: ""; position: fixed; inset: auto 0 0; height: 120px; z-index: -1; background: linear-gradient(transparent, #0008 60%, #000b); }
+#controls:has(#cinema-toggle:hover) #cinema-progress { opacity: 1; transition-duration: 150ms; }
+.cinema-rail { height: 3px; border-radius: 99px; background: linear-gradient(to right, #fafafa var(--fill), #ffffff2e var(--fill)); }
 fieldset:disabled button { opacity: .35; cursor: default; }
 .control-group { display: flex; align-items: center; gap: 2px; max-width: 100%; padding: 2px; }
 .control-group button { width: 36px; height: 36px; border-radius: 50%; }
