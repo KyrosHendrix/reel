@@ -34,6 +34,9 @@
   check(toggle.getAttribute('aria-pressed') === 'true', 'Cinema toggle enters the locked state');
   check([...document.querySelectorAll('#topbar, #playback-title, #controls fieldset')].every(el => el.getClientRects().length === 0),
     'Cinema mode must hide the title and other playback and window controls immediately');
+  const progress = document.querySelector('#cinema-progress');
+  check(progress && getComputedStyle(progress).opacity === '0' && getComputedStyle(progress).pointerEvents === 'none',
+    'Cinema progress must stay hidden and unclickable until the unlock button is hovered');
   const lockedRect = toggle.getBoundingClientRect();
   check(Math.abs(rect.left - lockedRect.left) <= 1 && Math.abs(rect.top - lockedRect.top) <= 1,
     'The unlock button must stay in the same place');
@@ -65,6 +68,7 @@
   toggle.click();
   await frame();
   check(toggle.getAttribute('aria-pressed') === 'false', 'Unlock button must exit cinema mode');
+  check(!document.querySelector('#cinema-progress'), 'Unlocking must remove the cinema progress line');
   check(document.querySelector('#seek-area').getClientRects().length > 0, 'Unlocking must restore the playback bar');
   check(JSON.stringify(disabled()) === JSON.stringify(baseline), 'Unlocking must restore the original enabled states');
   queue().click();

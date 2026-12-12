@@ -6,8 +6,8 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
-windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+sha2 = "0.11"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+windows-sys = { version = "0.101", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
