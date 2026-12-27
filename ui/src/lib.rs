@@ -63,7 +63,15 @@ pub fn file_name(path: &str) -> String {
         .unwrap_or_else(|_| name.into())
 }
 
-pub fn pasted_path(text: &str) -> Option<String> {
+pub fn pasted_paths(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(pasted_path)
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}
+
+fn pasted_path(text: &str) -> Option<String> {
     let text = text.trim().trim_matches('"');
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
@@ -128,6 +136,28 @@ pub fn shortcut(key: &str, control: bool) -> Option<Shortcut> {
         }),
         _ => return None,
     })
+}
+
+pub fn repeats_while_held(shortcut: &Shortcut) -> bool {
+    matches!(
+        shortcut,
+        Shortcut::Player(
+            Action::SeekBy { .. }
+                | Action::ChangeVolume { .. }
+                | Action::FrameStep { .. }
+                | Action::StepSpeed { .. }
+                | Action::ShiftSubtitles { .. }
+        )
+    )
+}
+
+pub fn browser_command(key: &str, control: bool) -> bool {
+    let key = key.to_ascii_lowercase();
+    if control {
+        key.chars().count() == 1 && !"acivxyz".contains(&key)
+    } else {
+        ["f3", "f5", "f7"].contains(&key.as_str())
+    }
 }
 
 const WHEEL_STEP_PIXELS: f64 = 100.0;
@@ -326,6 +356,93 @@ mod tests {
             shortcut("9", false),
             Some(Shortcut::Player(Action::Jump { fraction: 0.9 }))
         ));
+    }
+
+    #[test]
+    fn only_adjustments_repeat_while_a_key_is_held() {
+        let repeating: Vec<&str> = [
+            " ",
+            "k",
+            "ArrowLeft",
+            "ArrowRight",
+            "j",
+            "l",
+            "ArrowUp",
+            "ArrowDown",
+            "m",
+            ",",
+            ".",
+            "[",
+            "]",
+            "p",
+            "n",
+            "c",
+            "a",
+            "z",
+            "x",
+            "s",
+            "f",
+            "F11",
+            "Enter",
+            "q",
+            "t",
+            "?",
+            "5",
+        ]
+        .into_iter()
+        .filter(|key| repeats_while_held(&shortcut(key, false).unwrap()))
+        .collect();
+        assert_eq!(
+            repeating,
+            [
+                "ArrowLeft",
+                "ArrowRight",
+                "j",
+                "l",
+                "ArrowUp",
+                "ArrowDown",
+                ",",
+                ".",
+                "[",
+                "]",
+                "z",
+                "x"
+            ]
+        );
+    }
+
+    #[test]
+    fn browser_commands_are_blocked_without_losing_text_editing() {
+        for (key, control) in [
+            ("F5", false),
+            ("r", true),
+            ("P", true),
+            ("+", true),
+            ("0", true),
+        ] {
+            assert!(browser_command(key, control), "{key}");
+        }
+        for (key, control) in [
+            ("F11", false),
+            ("r", false),
+            ("c", true),
+            ("V", true),
+            ("Backspace", true),
+            ("ArrowLeft", true),
+            ("Tab", false),
+        ] {
+            assert!(!browser_command(key, control), "{key}");
+        }
+    }
+
+    #[test]
+    fn pasting_copied_files_opens_all_of_them_or_nothing() {
+        assert_eq!(
+            pasted_paths("\"C:\\a.mkv\"\r\n\"C:\\b.mkv\"\r\n"),
+            [r"C:\a.mkv", r"C:\b.mkv"]
+        );
+        assert!(pasted_paths("https://example/video\nand more words").is_empty());
+        assert!(pasted_paths("\n").is_empty());
     }
 
     #[test]
