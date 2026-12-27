@@ -1,7 +1,7 @@
 - Reel is a Windows-only media player: a Yew (WebAssembly) interface in a transparent Tauri 2 webview over an external mpv process driven through a named pipe.
 - `crates/reel-model` is shared by `src-tauri` (package `reel`) and `ui` (package `reel-ui`). Keep it free of dependencies on either, and keep those two independent of each other.
 - The four crates are separate Cargo projects with no workspace. Pass `--manifest-path` from the repository root. `crates/reel-verify` holds the native developer tools and depends on none of the others.
-- Day-to-day work lands on `dev`. `main` is the GitHub default branch and trails it.
+- `main` is the only long-lived branch. Create each branch from `main`, merge it straight into `main`, then delete it. Do not create a `dev` branch.
 - There is no CI. The checks under Checks run only when you run them.
 - `README.md` owns build, run, and user data instructions. `docs/rust-player.md` owns the interface contract and playback ownership. `GLOSSARY.md` owns domain terms, and `docs/adr/` owns decisions.
 - `docs/records/` and `docs/spec/` are ignored by Git and exist only on the owner's machine. Do not link to either from tracked files. `docs/records/` holds past migration, benchmark, and experiment logs; do not rewrite their results to match current code. `docs/spec/` describes planned work, not current behavior.
