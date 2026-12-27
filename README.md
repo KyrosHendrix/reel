@@ -137,7 +137,8 @@ cargo run --release --manifest-path crates/reel-verify/Cargo.toml --bin benchmar
 The [glossary](GLOSSARY.md) defines the project's terms. [Decision records](docs/adr) explain the choices behind the [Rust interface in a webview](docs/adr/0001-rust-interface-in-transparent-webview.md) and the [single player worker](docs/adr/0002-single-player-worker.md).
 
 - `crates/reel-model`: shared actions, snapshots, and preferences.
-- `src-tauri/src/main.rs`: the window, the mpv process, the command mailbox, and Tauri commands.
+- `src-tauri/src/main.rs`: the window, the mpv process, file dialogs, and Tauri commands.
+- `src-tauri/src/worker.rs`: the mpv pipes, the command mailbox, and the updates sent to the interface.
 - `src-tauri/src/player.rs`: playback policy, queue operations, resume rules, and saved preferences.
 - `ui/src/app.rs`: the interface, its temporary drafts, and interaction.
 - `ui/src/bridge.rs`: the binding between Rust WebAssembly and Tauri's JavaScript APIs.

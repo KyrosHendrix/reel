@@ -12,9 +12,13 @@ The UI accepts the first snapshot, including revision zero, then discards equal 
 
 One worker owns the mpv command connection, playback state, and persisted preferences. Commands and mpv events enter its bounded mailbox. The event reader has a separate mpv pipe because reads and writes on one pipe block each other.
 
+The worker connects to mpv on its own thread, so the window appears before mpv answers. Actions sent earlier wait in the mailbox.
+
+One file load makes mpv report many properties. The worker collects them for up to 16 ms and sends one snapshot. Progress updates carry only the position and buffered time, and apply on top of the snapshot with the same revision. The worker saves changed data when 300 ms pass without an action, or after 2 seconds at most.
+
 The worker coalesces consecutive seek previews without crossing exact seek commits or other actions. The interface also collapses queued seek previews and subtitle drafts, keeping the final request and preserving intervening actions.
 
-`src-tauri/src/player.rs` validates mpv properties, dispatches actions, and saves preferences. `src-tauri/src/main.rs` handles process lifetime, Tauri commands, file dialogs, the mailbox, and event forwarding. Command-line files open during native startup, independently of interface initialization.
+`src-tauri/src/player.rs` validates mpv properties, dispatches actions, and saves preferences. `src-tauri/src/worker.rs` handles the mpv pipes, the mailbox, and the updates to the interface. `src-tauri/src/main.rs` handles process lifetime, Tauri commands, and file dialogs. Command-line files open during native startup, independently of interface initialization.
 
 ## State and persistence
 

@@ -24,19 +24,23 @@
 
 ## Playback worker
 
-- Only the thread running `run_player` in `src-tauri/src/main.rs` touches `Player` and its command pipe. Other threads send `Work` into its mailbox.
+- Only the thread running `run_player` in `src-tauri/src/worker.rs` touches `Player` and its command pipe. Other threads send `Work` into its mailbox.
 - Keep file dialogs and long work off that thread. Dialogs run in `spawn_blocking` inside `player_action`, and marker analysis has its own thread.
 - Keep the command and event pipes separate. Reads and writes on one pipe block each other.
 - Pass every mpv process Reel spawns to `job::kill_with_reel`, so mpv cannot outlive a Reel that was killed or crashed.
 - Increase `Player`'s revision for every change the interface must show. The interface drops snapshots whose revision is not newer.
+- Send every `View` that leaves the worker through `Publisher`. It keeps the revision that progress updates must match. A view sent another way stops the timeline until the next state change.
+- mpv events are collected for up to 16 ms into one `player-state`. Send nothing when `PlayerState::apply` reports no change.
 - `time-pos` and `demuxer-cache-time` changes go out as `player-progress`, at most every 200 ms, which applies only on top of the matching full snapshot. Other changes need `player-state`.
 - Coalesce only consecutive previews. `coalesce_seek_previews` and `replaces_preview` must never cross an exact seek or an unrelated action.
 
 ## Adding actions and mpv properties
 
 - Add an action to `Action` in `crates/reel-model/src/lib.rs`, then handle it in `Player::dispatch`. `dispatch` ends in `_ => {}`, so a missing arm compiles and silently does nothing. Add a test that proves the arm runs.
+- Before an action that toggles or steps a value, call `refresh` for that property. The copy in `PlayerState` can be older than a quick series of actions.
 - An action that needs a native dialog is resolved in `player_action` before it reaches the worker.
 - Space and Enter activate a focused button, and a focused slider keeps its keys, only after Tab navigation. After a pointer press, every shortcut applies, so focus a mouse action leaves behind cannot swallow a shortcut.
+- A held key repeats only for the actions in `repeats_while_held` in `ui/src/lib.rs`. Add a new adjustment there, and leave toggles out. `browser_command` lists the WebView2 keys that Reel blocks.
 - A new keyboard shortcut goes in `shortcut` in `ui/src/lib.rs`, in the list in `help_view`, and in the `shortcuts_cover_playback_without_ctrl_leaking` test.
 - To read a new mpv property, add it to `OBSERVED`, add a `PlayerState` field and its default, and add an arm to `PlayerState::apply`. `apply` also ignores unknown names.
 - `PlayerState` serializes in kebab-case. In `apply`, turn a null or invalid mpv value into a safe default.
@@ -44,7 +48,9 @@
 ## Resume, queue, and saved data
 
 - Call `persist_resume_before_switch` before a command that switches or replaces the current file, and abort the switch if it fails. Otherwise the person loses their Resume Position. `shutdown` applies the same `should_resume` rule itself.
+- Start a queue entry with `playlist-play-index`. A write to `playlist-pos` does nothing when mpv already marks that entry as current, and mpv does so while it starts.
 - Resolve queue actions by entry ID against mpv's live playlist, as `queue_entry` and `move_queue` do. Positions held by the interface can be stale.
+- Add several files through `append_media`. One `loadfile` per file blocks the worker for a large folder.
 - Report queue changes to `QueueStore`. Call `mark_edited` after a person's edit and `observe_change` for playback movement. Wrap a replacement in `begin_replacement` and `track_replacement`. These keep Unavailable Media in the Saved Queue until a replacement loads.
 - Save through `write_json`, which replaces the file atomically. For `playlists.json`, `intro-ranges.json`, `markers.json`, and `intro-prints.json`, take `lock_for_update` and re-read inside the lock, because several Reel windows can write them. `edit_store` does both for `markers.json`.
 - Keep saved JSON readable by the new version: give new fields a default and do not rename existing ones. A `preferences.json` or `queue.json` that fails to parse loads as empty, and a later save overwrites it.

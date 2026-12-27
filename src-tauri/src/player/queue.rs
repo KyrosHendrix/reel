@@ -11,6 +11,8 @@ use std::{
     },
 };
 
+const LIST_APPEND_THRESHOLD: usize = 4;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct SavedQueue {
@@ -300,12 +302,50 @@ impl<T: Transport> Player<T> {
             return Ok(());
         };
         self.queue.observe_change();
-        for path in &queue.paths {
-            self.transport
-                .request(json!(["loadfile", path, "append"]))?;
-        }
-        self.set("playlist-pos", json!(active))?;
+        self.append_media(&queue.paths, "append", false)?;
+        self.transport
+            .request(json!(["playlist-play-index", active]))?;
         self.set("pause", json!(false))
+    }
+
+    pub(super) fn append_media(
+        &mut self,
+        paths: &[String],
+        mode: &str,
+        edited: bool,
+    ) -> Result<(), String> {
+        let listed = paths.len() >= LIST_APPEND_THRESHOLD && self.append_list(paths, mode).is_ok();
+        if listed && edited {
+            self.queue.mark_edited();
+        }
+        for path in if listed { &[] } else { paths } {
+            self.transport.request(json!(["loadfile", path, mode]))?;
+            if edited {
+                self.queue.mark_edited();
+            }
+        }
+        Ok(())
+    }
+
+    fn append_list(&mut self, paths: &[String], mode: &str) -> Result<(), String> {
+        if !paths.iter().all(|path| survives_a_list(path)) {
+            return Err("A path cannot be written to a playlist".into());
+        }
+        let list = self
+            .queue
+            .path
+            .with_file_name(format!(".reel-{}-append.m3u8", std::process::id()));
+        let written = list
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::write(&list, format!("#EXTM3U\n{}\n", paths.join("\n"))))
+            .map_err(|error| error.to_string());
+        let appended = written.and_then(|()| {
+            self.transport
+                .request(json!(["loadlist", list.to_string_lossy(), mode]))
+        });
+        let _ = fs::remove_file(&list);
+        appended.map(|_| ())
     }
 
     pub(super) fn move_queue(&mut self, id: i64, before: Option<i64>) -> Result<(), String> {
@@ -381,6 +421,12 @@ impl<T: Transport> Player<T> {
         let contents = m3u8(&queue.paths, parent)?;
         write_atomic(&destination, contents.as_bytes())
     }
+}
+
+fn survives_a_list(path: &str) -> bool {
+    path == path.trim()
+        && !path.contains(['\r', '\n'])
+        && (path.contains("://") || Path::new(path).is_absolute())
 }
 
 fn m3u8(paths: &[String], parent: &Path) -> Result<String, String> {

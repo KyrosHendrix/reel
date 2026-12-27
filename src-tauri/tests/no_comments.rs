@@ -114,12 +114,14 @@ fn language_for_path(path: &Path) -> Option<Language> {
 }
 
 fn decode_utf16(bytes: &[u8], combine: fn([u8; 2]) -> u16) -> Result<String, String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("UTF-16 stream has an odd number of bytes".to_string());
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| combine([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| combine(*pair))
         .collect();
     String::from_utf16(&units).map_err(|error| error.to_string())
 }

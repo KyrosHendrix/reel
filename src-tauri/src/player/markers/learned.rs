@@ -1,5 +1,5 @@
 use super::super::queue::{lock_for_update, read_json_or_default, write_json};
-use super::{episode, longest_shared, stamp, Episode, Print, Prints, Stamp, FRAME};
+use super::{episode, longest_shared, stamp, Episode, Print, Prints, Stamp, FRAME, HEAD_SECONDS};
 use reel_model::IntroRange;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -225,7 +225,7 @@ pub(super) fn follow_saved_intros(
         });
     }
     let mut learn = |path: &Path, found: &Episode, range| {
-        if !learnable(range) || cancelled() {
+        if !learnable(range) || range.end > HEAD_SECONDS || cancelled() {
             return false;
         }
         let Some(source) = stamp(path) else {

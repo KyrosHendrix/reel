@@ -39,6 +39,11 @@ pub trait Transport {
     fn request(&mut self, command: Value) -> Result<Value, String>;
 }
 
+struct EarlySeeks {
+    entry: i64,
+    seeks: Vec<(Value, &'static str)>,
+}
+
 pub struct Player<T> {
     pub transport: T,
     pub state: PlayerState,
@@ -48,6 +53,7 @@ pub struct Player<T> {
     intro_ranges: BTreeMap<String, IntroRange>,
     markers: Option<(String, Markers)>,
     queue: QueueStore,
+    early_seeks: Option<EarlySeeks>,
     migrated: bool,
     pub dirty: bool,
     pub intro_changed: bool,
@@ -99,6 +105,7 @@ impl<T: Transport> Player<T> {
             intro_ranges,
             markers: None,
             queue,
+            early_seeks: None,
             migrated,
             dirty: false,
             intro_changed: false,
@@ -297,6 +304,85 @@ impl<T: Transport> Player<T> {
         Ok(())
     }
 
+    fn refresh(&mut self, names: &[&str]) {
+        for name in names {
+            match self.transport.request(json!(["get_property", name])) {
+                Ok(Value::Null) => {}
+                Ok(value) => {
+                    self.state.apply(name, value);
+                }
+                Err(_) if *name == "time-pos" => {
+                    self.state.apply(name, Value::Null);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn seek(&mut self, amount: Value, mode: &str) -> Result<bool, String> {
+        let sought = self.transport.request(json!(["seek", amount, mode]));
+        match sought {
+            Ok(_) => Ok(true),
+            Err(error) => match self
+                .transport
+                .request(json!(["get_property", "idle-active"]))
+            {
+                Ok(_) => Ok(false),
+                Err(_) => Err(error),
+            },
+        }
+    }
+
+    fn current_entry(&mut self) -> Option<i64> {
+        let playlist = self
+            .transport
+            .request(json!(["get_property", "playlist"]))
+            .ok()?;
+        playlist
+            .as_array()?
+            .iter()
+            .find(|entry| entry["current"] == true)?["id"]
+            .as_i64()
+    }
+
+    fn seek_when_ready(&mut self, amount: Value, mode: &'static str) -> Result<bool, String> {
+        if self.early_seeks.is_none() && self.seek(amount.clone(), mode)? {
+            return Ok(true);
+        }
+        let Some(entry) = self.current_entry() else {
+            self.early_seeks = None;
+            return Ok(false);
+        };
+        let mut seeks = self
+            .early_seeks
+            .take()
+            .filter(|early| early.entry == entry && mode.starts_with("relative"))
+            .map(|early| early.seeks)
+            .unwrap_or_default();
+        seeks.push((amount, mode));
+        self.early_seeks = Some(EarlySeeks { entry, seeks });
+        self.run_early_seeks()
+    }
+
+    fn run_early_seeks(&mut self) -> Result<bool, String> {
+        let Some(early) = self.early_seeks.take() else {
+            return Ok(true);
+        };
+        if self.current_entry() != Some(early.entry) {
+            return Ok(false);
+        }
+        for (index, (amount, mode)) in early.seeks.iter().enumerate() {
+            if !self.seek(amount.clone(), mode)? {
+                self.early_seeks = Some(EarlySeeks {
+                    entry: early.entry,
+                    seeks: early.seeks[index..].to_vec(),
+                });
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn current_resume_eligibility(&mut self) -> Option<bool> {
         let position = self
             .transport
@@ -363,15 +449,20 @@ impl<T: Transport> Player<T> {
         match message["event"].as_str() {
             Some("property-change") => {
                 if let Some(name) = message["name"].as_str().filter(|n| OBSERVED.contains(n)) {
-                    self.state.apply(name, message["data"].clone());
+                    let changed = self.state.apply(name, message["data"].clone());
                     if name == "playlist" && message["data"].is_array() {
                         self.queue.observe_change();
                     }
                     if name == "volume" && message["data"].as_f64().is_some() {
-                        self.preferences.volume = self.state.volume.clamp(0.0, 150.0);
-                        self.dirty = true;
+                        let volume = self.state.volume.clamp(0.0, 150.0);
+                        if self.preferences.volume != volume {
+                            self.preferences.volume = volume;
+                            self.dirty = true;
+                        }
                     }
-                    self.revision += 1;
+                    if changed {
+                        self.revision += 1;
+                    }
                 }
             }
             Some("start-file") => self.queue.start_file(message["playlist_entry_id"].as_i64()),
@@ -379,7 +470,12 @@ impl<T: Transport> Player<T> {
                 self.queue.file_loaded();
                 self.apply_appearance()?;
             }
+            Some("playback-restart") => {
+                let _ = self.run_early_seeks();
+            }
             Some("end-file") => {
+                let ended = message["playlist_entry_id"].as_i64();
+                self.early_seeks.take_if(|early| Some(early.entry) == ended);
                 self.queue.follow_redirect(&message);
                 if message["reason"] == "error" {
                     return Ok(Some("This file cannot be played".into()));
@@ -394,6 +490,12 @@ impl<T: Transport> Player<T> {
     }
 
     pub fn dispatch(&mut self, action: Action) -> Result<Option<String>, String> {
+        let result = self.perform(action);
+        self.revision += 1;
+        result
+    }
+
+    fn perform(&mut self, action: Action) -> Result<Option<String>, String> {
         let mut notice = None;
         match action {
             Action::OpenFiles { .. } => {
@@ -408,7 +510,11 @@ impl<T: Transport> Player<T> {
                     });
                 if media.is_empty() {
                     for path in subtitles {
-                        self.transport.request(json!(["sub-add", path, "select"]))?;
+                        let added = self.transport.request(json!(["sub-add", path, "select"]));
+                        if added.is_err() && self.state.idle_active {
+                            return Err("Open a video before you add subtitles".into());
+                        }
+                        added?;
                     }
                 } else {
                     if !append && media.len() == 1 && !media[0].contains("://") {
@@ -424,25 +530,26 @@ impl<T: Transport> Player<T> {
                         .map(|path| path.replace(';', r"\;"))
                         .collect::<Vec<_>>()
                         .join(";");
-                    for (index, path) in media.iter().enumerate() {
-                        let mode = if index == 0 && !append {
-                            "replace"
+                    let mut rest = media.as_slice();
+                    if let Some((first, others)) = media
+                        .split_first()
+                        .filter(|_| !append || !subtitle_files.is_empty())
+                    {
+                        let mode = if append { "append-play" } else { "replace" };
+                        self.transport.request(if subtitle_files.is_empty() {
+                            json!(["loadfile", first, mode])
                         } else {
-                            "append-play"
-                        };
-                        let command = if index == 0 && !subtitle_files.is_empty() {
-                            json!(["loadfile", path, mode, -1, {
+                            json!(["loadfile", first, mode, -1, {
                                 "sub-files-add": subtitle_files,
                                 "sid": "auto"
                             }])
-                        } else {
-                            json!(["loadfile", path, mode])
-                        };
-                        self.transport.request(command)?;
+                        })?;
                         if append {
                             self.queue.mark_edited();
                         }
+                        rest = others;
                     }
+                    self.append_media(rest, "append-play", append)?;
                     if !append {
                         self.track_replacement()?;
                         self.set("pause", json!(false))?;
@@ -450,52 +557,59 @@ impl<T: Transport> Player<T> {
                 }
             }
             Action::TogglePause if !self.state.idle_active => {
+                self.refresh(&["pause", "time-pos"]);
                 if self.state.pause
                     && self.state.duration > 0.0
                     && self.state.time_pos >= self.state.duration - 0.25
                 {
-                    self.transport.request(json!(["seek", 0, "absolute"]))?;
+                    self.seek(json!(0), "absolute")?;
                 }
                 self.set("pause", json!(!self.state.pause))?;
             }
             Action::SeekBy { delta } if !self.state.idle_active => {
                 finite(delta)?;
-                self.transport
-                    .request(json!(["seek", delta, "relative+exact"]))?;
-                self.state.time_pos = (self.state.time_pos + delta).clamp(0.0, self.state.duration);
-                notice = Some(format!(
-                    "{} / {}",
-                    clock(self.state.time_pos),
-                    clock(self.state.duration)
-                ));
+                if self.seek_when_ready(json!(delta), "relative+exact")? {
+                    let position = (self.state.time_pos + delta).max(0.0);
+                    notice = Some(if self.state.duration > 0.0 {
+                        self.state.time_pos = position.min(self.state.duration);
+                        format!(
+                            "{} / {}",
+                            clock(self.state.time_pos),
+                            clock(self.state.duration)
+                        )
+                    } else {
+                        self.state.time_pos = position;
+                        clock(position)
+                    });
+                }
             }
             Action::Seek { fraction, exact } => {
                 let percent = finite(fraction)?.clamp(0.0, 1.0) * 100.0;
-                self.transport.request(json!([
-                    "seek",
-                    percent,
+                self.seek_when_ready(
+                    json!(percent),
                     if exact {
                         "absolute-percent+exact"
                     } else {
                         "absolute-percent+keyframes"
-                    }
-                ]))?;
+                    },
+                )?;
             }
             Action::Jump { fraction } if self.state.duration > 0.0 => {
-                self.transport.request(json!([
-                    "seek",
-                    finite(fraction)?.clamp(0.0, 1.0) * 100.0,
-                    "absolute-percent"
-                ]))?;
+                self.seek_when_ready(
+                    json!(finite(fraction)?.clamp(0.0, 1.0) * 100.0),
+                    "absolute-percent",
+                )?;
             }
             Action::SetVolume { value } => self.volume(value)?,
             Action::ChangeVolume { delta } => {
+                self.refresh(&["volume", "mute"]);
                 let value =
                     ((self.state.volume / 5.0).round() * 5.0 + finite(delta)?).clamp(0.0, 150.0);
                 self.volume(value)?;
                 notice = Some(format!("Volume {value}%"));
             }
             Action::ToggleMute => {
+                self.refresh(&["mute"]);
                 notice = Some(if self.state.mute { "Unmuted" } else { "Muted" }.into());
                 self.set("mute", json!(!self.state.mute))?;
             }
@@ -504,6 +618,7 @@ impl<T: Transport> Player<T> {
                 notice = Some(format!("{value}×"));
             }
             Action::StepSpeed { direction } => {
+                self.refresh(&["speed"]);
                 let next = if direction > 0 {
                     SPEEDS.iter().find(|v| **v > self.state.speed + 0.001)
                 } else {
@@ -516,11 +631,13 @@ impl<T: Transport> Player<T> {
                 }
             }
             Action::Previous if !self.state.idle_active => {
+                self.refresh(&["time-pos", "playlist", "loop-playlist"]);
                 let restart = self.state.time_pos > 3.0
                     || self.state.playlist.len() < 2
                     || (self.on_first_queue_entry() && !repeats(&self.state.loop_playlist));
                 if restart {
-                    self.transport.request(json!(["seek", 0, "absolute"]))?;
+                    self.early_seeks = None;
+                    self.seek(json!(0), "absolute")?;
                 } else {
                     self.persist_resume_before_switch()?;
                     self.transport.request(json!(["playlist-prev"]))?;
@@ -528,6 +645,7 @@ impl<T: Transport> Player<T> {
                 }
             }
             Action::Next if !self.state.idle_active => {
+                self.refresh(&["loop-playlist"]);
                 if repeats(&self.state.loop_playlist) || !self.on_last_queue_entry()? {
                     self.persist_resume_before_switch()?;
                     self.transport.request(json!(["playlist-next"]))?;
@@ -535,6 +653,7 @@ impl<T: Transport> Player<T> {
                 }
             }
             Action::CycleRepeat => {
+                self.refresh(&["loop-file", "loop-playlist"]);
                 let all = repeats(&self.state.loop_playlist);
                 let one = repeats(&self.state.loop_file);
                 self.set("loop-file", json!(if all { "inf" } else { "no" }))?;
@@ -585,7 +704,10 @@ impl<T: Transport> Player<T> {
                     if !is_current {
                         self.persist_resume_before_switch()?;
                     }
-                    self.set("playlist-pos", json!(index))?;
+                    if !is_current || self.state.idle_active {
+                        self.transport
+                            .request(json!(["playlist-play-index", index]))?;
+                    }
                     self.queue.observe_change();
                 }
             }
@@ -683,7 +805,6 @@ impl<T: Transport> Player<T> {
             }
             _ => {}
         }
-        self.revision += 1;
         Ok(notice)
     }
 
