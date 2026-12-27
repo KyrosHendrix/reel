@@ -25,10 +25,12 @@
 ## Playback worker
 
 - Only the thread running `run_player` in `src-tauri/src/worker.rs` touches `Player` and its command pipe. Other threads send `Work` into its mailbox.
+- Keep mpv's start off the main thread. Keep `--force-window=no` on its command line and set `wid` first, or mpv opens a window of its own.
 - Keep file dialogs and long work off that thread. Dialogs run in `spawn_blocking` inside `player_action`, and marker analysis has its own thread.
 - Keep the command and event pipes separate. Reads and writes on one pipe block each other.
 - Pass every mpv process Reel spawns to `job::kill_with_reel`, so mpv cannot outlive a Reel that was killed or crashed.
 - Increase `Player`'s revision for every change the interface must show. The interface drops snapshots whose revision is not newer.
+- Only `player_snapshot` and the `player-state` event that follows a Queue change carry the Queue. Send every other `View` through `without_queue`, and read a received one through `restore_queue`.
 - Send every `View` that leaves the worker through `Publisher`. It keeps the revision that progress updates must match. A view sent another way stops the timeline until the next state change.
 - mpv events are collected for up to 16 ms into one `player-state`. Send nothing when `PlayerState::apply` reports no change.
 - `time-pos` and `demuxer-cache-time` changes go out as `player-progress`, at most every 200 ms, which applies only on top of the matching full snapshot. Other changes need `player-state`.
@@ -37,7 +39,8 @@
 ## Adding actions and mpv properties
 
 - Add an action to `Action` in `crates/reel-model/src/lib.rs`, then handle it in `Player::dispatch`. `dispatch` ends in `_ => {}`, so a missing arm compiles and silently does nothing. Add a test that proves the arm runs.
-- Before an action that toggles or steps a value, call `refresh` for that property. The copy in `PlayerState` can be older than a quick series of actions.
+- Before an action that toggles or steps a value, call `refresh` for that property. The copy in `PlayerState` can be older than a quick series of actions. `TogglePause` skips it away from the end of the media: one `cycle` lets mpv use its live value and pauses sooner.
+- Send commands that do not depend on each other through `request_all`. Each `request` waits for its own answer from mpv.
 - An action that needs a native dialog is resolved in `player_action` before it reaches the worker.
 - Space and Enter activate a focused button, and a focused slider keeps its keys, only after Tab navigation. After a pointer press, every shortcut applies, so focus a mouse action leaves behind cannot swallow a shortcut.
 - A held key repeats only for the actions in `repeats_while_held` in `ui/src/lib.rs`. Add a new adjustment there, and leave toggles out. `browser_command` lists the WebView2 keys that Reel blocks.
@@ -60,7 +63,7 @@
 
 - Increment `VERSION` in `src-tauri/src/player/markers.rs` when a change alters analysis results. Otherwise cached results keep being used.
 - Increment `PRINT_VERSION` in `src-tauri/src/player/markers/learned.rs` when a change alters the audio fingerprint. Old Learned Intros are then ignored. Those from Saved Intros are rebuilt while their files exist.
-- Only the analyzer thread decodes audio and adds Learned Intros. Read `docs/adr/0003-learn-intros-per-series.md` before adding another intro source.
+- Only the analyzer thread decodes audio, through `Prints::load` or `Prints::get`, and adds Learned Intros. Do not start analysis before `playback-restart`, because it competes with mpv for the processor while a video opens. Shutdown calls `Analyzer::stop`, so no decoder outlives Reel; long analysis work must keep checking `cancelled`. Read `docs/adr/0003-learn-intros-per-series.md` before adding another intro source.
 - Preserve `intro_dismissed` when re-analyzing an unchanged file, and cache only complete analyses.
 - Opening a file and restoring a one-entry queue both use `later_episodes`. Check both when you change episode parsing.
 
@@ -70,6 +73,9 @@
 - In Cinema Mode, `App::update` drops every `Msg` missing from its allow-list. Add a new background or reply message to that list, and disable or hide each new control while `self.cinema` is set.
 - A new Tauri window method needs its permission in `src-tauri/capabilities/default.json`.
 - A new `Icon` name needs a path in `ui/src/widgets.rs`. An unknown name renders an empty icon without an error.
+- The Queue panel renders only the rows near the scroll position when the Queue has more than 60 Queue Entries, so every row must stay `--queue-row` high.
+- `player-progress` redraws only `SeekRow`. If another part of `App` starts to depend on the position, make `App::progress` return `true` when that part changes.
+- Read layout sizes in the `ResizeObserver` message. Reading one in `rendered` forces a layout before the first paint.
 - Do not re-render when nothing visible changed. Pointer movement over visible controls returns `false` through `PointerWake`.
 - `crates/reel-verify/src/bin/verify-subtitles/` and `scripts/check-cinema.js` find elements by ID, class, label, and text. Update them with the markup they check. `check-cinema.js` is evaluated inside the page, so it stays JavaScript.
 

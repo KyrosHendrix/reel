@@ -303,6 +303,10 @@ impl AspectRatio {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct View {
     pub revision: u64,
+    #[serde(default)]
+    pub queue_revision: u64,
+    #[serde(default)]
+    pub queue_omitted: bool,
     pub state: PlayerState,
     pub preferences: Preferences,
     pub saved_playlists: Arc<[String]>,
@@ -314,6 +318,31 @@ pub struct View {
     pub credits_start: Option<f64>,
     #[serde(default)]
     pub no_intro: Option<NoIntroReason>,
+}
+
+impl View {
+    pub fn without_queue(&self) -> Self {
+        Self {
+            queue_omitted: true,
+            state: PlayerState {
+                playlist: Arc::default(),
+                ..self.state.clone()
+            },
+            ..self.clone()
+        }
+    }
+
+    pub fn restore_queue(&mut self, known: &View) -> bool {
+        if !self.queue_omitted {
+            return true;
+        }
+        if self.queue_revision != known.queue_revision {
+            return false;
+        }
+        self.state.playlist = known.state.playlist.clone();
+        self.queue_omitted = false;
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

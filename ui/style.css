@@ -128,9 +128,9 @@ input[type=range]:disabled { cursor: default; opacity: .4; }
 #queue { position: absolute; top: 56px; right: var(--controls-inset); bottom: var(--panel-bottom); width: min(340px,calc(100% - 40px)); display: flex; flex-direction: column; border-radius: 18px; padding: 12px; backdrop-filter: blur(32px) saturate(160%); z-index: 20; }
 #queue header, #appearance header, #help header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 #queue h2, #appearance h2, #help h2 { flex: 1; }
-.queue-scroll { min-height: 0; overflow-y: auto; flex: 1; }
+.queue-scroll { --queue-row: 32px; min-height: 0; overflow-y: auto; flex: 1; }
 .queue-scroll ol { padding: 0; list-style: none; }
-.queue-scroll li { display: flex; align-items: center; border-radius: 8px; content-visibility: auto; contain-intrinsic-size: auto 32px; }
+.queue-scroll li { display: flex; align-items: center; border-radius: 8px; content-visibility: auto; height: var(--queue-row); contain-intrinsic-size: auto var(--queue-row); }
 .queue-scroll li[aria-current=true] { background: #ffffff12; }
 .queue-title { display: block; min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .queue-scroll .icon-button { width: 28px; }

@@ -1,10 +1,13 @@
-use crate::player::{self, Action, LegacyPreferences, PlaybackProgress, Player, Transport, View};
+use crate::player::{
+    self, markers::Analyzer, Action, LegacyPreferences, PlaybackProgress, Player, QueueEntry,
+    Transport, View,
+};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
@@ -32,6 +35,21 @@ impl Conn {
     fn send(&mut self, message: Value) -> std::io::Result<()> {
         self.writer.write_all(format!("{message}\n").as_bytes())
     }
+
+    fn answer(&mut self, id: u64) -> Result<Value, String> {
+        while let Some(mut message) = next_message(&mut self.reader).map_err(|e| e.to_string())? {
+            if message["request_id"] == id {
+                return match message["error"].as_str() {
+                    Some("success") => Ok(message["data"].take()),
+                    other => Err(format!(
+                        "Playback command failed: {}",
+                        other.unwrap_or("unknown mpv error")
+                    )),
+                };
+            }
+        }
+        Err("mpv closed the connection".into())
+    }
 }
 
 fn next_message(reader: &mut impl BufRead) -> std::io::Result<Option<Value>> {
@@ -49,22 +67,23 @@ fn next_message(reader: &mut impl BufRead) -> std::io::Result<Option<Value>> {
 
 impl Transport for Conn {
     fn request(&mut self, command: Value) -> Result<Value, String> {
-        self.last_id += 1;
-        let id = self.last_id;
-        self.send(json!({ "command": command, "request_id": id }))
-            .map_err(|e| e.to_string())?;
-        while let Some(mut message) = next_message(&mut self.reader).map_err(|e| e.to_string())? {
-            if message["request_id"] == id {
-                return match message["error"].as_str() {
-                    Some("success") => Ok(message["data"].take()),
-                    other => Err(format!(
-                        "Playback command failed: {}",
-                        other.unwrap_or("unknown mpv error")
-                    )),
-                };
-            }
+        self.request_all(vec![command]).remove(0)
+    }
+
+    fn request_all(&mut self, commands: Vec<Value>) -> Vec<Result<Value, String>> {
+        let first = self.last_id + 1;
+        let mut lines = String::new();
+        for command in &commands {
+            self.last_id += 1;
+            lines += &format!(
+                "{}\n",
+                json!({ "command": command, "request_id": self.last_id })
+            );
         }
-        Err("mpv closed the connection".into())
+        if let Err(error) = self.writer.write_all(lines.as_bytes()) {
+            return vec![Err(error.to_string()); commands.len()];
+        }
+        (first..=self.last_id).map(|id| self.answer(id)).collect()
     }
 }
 
@@ -99,6 +118,9 @@ pub enum Update<'a> {
 
 struct Publisher<E> {
     emit: E,
+    queue: Arc<[QueueEntry]>,
+    queue_revision: u64,
+    queue_sent: bool,
     state_revision: u64,
     state_due: Option<Instant>,
     progress_due: bool,
@@ -109,6 +131,9 @@ impl<E: Fn(Update)> Publisher<E> {
     fn new(emit: E, state_revision: u64) -> Self {
         Self {
             emit,
+            queue: Arc::default(),
+            queue_revision: 0,
+            queue_sent: true,
             state_revision,
             state_due: None,
             progress_due: false,
@@ -121,11 +146,22 @@ impl<E: Fn(Update)> Publisher<E> {
     }
 
     fn publish<T: Transport>(&mut self, player: &Player<T>) -> View {
-        let view = player.view();
+        let mut view = player.view();
+        let queue = &view.state.playlist;
+        if !Arc::ptr_eq(&self.queue, queue) && self.queue != *queue {
+            self.queue_revision += 1;
+            self.queue_sent = false;
+        }
+        self.queue = queue.clone();
+        view.queue_revision = self.queue_revision;
         self.state_revision = view.revision;
         self.state_due = None;
         self.progress_due = false;
-        (self.emit)(Update::State(&view));
+        if std::mem::replace(&mut self.queue_sent, true) {
+            (self.emit)(Update::State(&view.without_queue()));
+        } else {
+            (self.emit)(Update::State(&view));
+        }
         view
     }
 
@@ -155,11 +191,12 @@ pub fn run_player<T: Transport>(
     receiver: mpsc::Receiver<Work>,
     emit: impl Fn(Update),
     files: Vec<String>,
-    analyzer: mpsc::Sender<String>,
+    analyzer: Analyzer,
 ) {
     let initialized = player.initialize(files);
+    let shown = player.show_video();
     let mut publisher = Publisher::new(emit, player.revision());
-    if let Err(error) = initialized {
+    for error in [initialized, shown].into_iter().filter_map(Result::err) {
         publisher.notice(error);
     }
     let mut deferred = VecDeque::new();
@@ -167,6 +204,7 @@ pub fn run_player<T: Transport>(
     let mut last_action = None::<Instant>;
     let mut save_failed = false;
     let mut analyzed_path = None;
+    let mut playing = false;
     loop {
         let work = deferred.pop_front().map(Ok).unwrap_or_else(|| {
             receiver.recv_timeout(if publisher.state_due.is_some() {
@@ -192,13 +230,18 @@ pub fn run_player<T: Transport>(
                 if let Ok(Some(notice)) = &dispatched {
                     publisher.notice(notice.clone());
                 }
-                let view = publisher.publish(&player);
+                let view = publisher.publish(&player).without_queue();
                 let result = dispatched.map(|_| view);
                 for reply in replies {
                     let _ = reply.send(result.clone());
                 }
             }
             Ok(Work::Event(message)) => {
+                match message["event"].as_str() {
+                    Some("start-file") => playing = false,
+                    Some("playback-restart") => playing = true,
+                    _ => {}
+                }
                 let progress_only = message["event"] == "property-change"
                     && matches!(
                         message["name"].as_str(),
@@ -221,7 +264,7 @@ pub fn run_player<T: Transport>(
                 if matches!(exported, Some(Ok(()))) {
                     publisher.notice("Playlist exported".into());
                 }
-                let view = publisher.publish(&player);
+                let view = publisher.publish(&player).without_queue();
                 let _ = reply.send(exported.unwrap_or(Ok(())).map(|()| view));
             }
             Ok(Work::Markers(media, markers)) => {
@@ -234,6 +277,7 @@ pub fn run_player<T: Transport>(
             Ok(Work::Shutdown(reply)) => {
                 save(&mut player, &publisher, &mut save_failed);
                 player.shutdown();
+                analyzer.stop();
                 let _ = reply.send(());
                 break;
             }
@@ -242,10 +286,10 @@ pub fn run_player<T: Transport>(
         }
         publisher.flush(&player, settled);
         let intro_changed = std::mem::take(&mut player.intro_changed);
-        if intro_changed || player.state.path != analyzed_path {
+        if intro_changed || (playing && player.state.path != analyzed_path) {
             analyzed_path = player.state.path.clone();
             if let Some(media) = &analyzed_path {
-                let _ = analyzer.send(media.clone());
+                analyzer.analyze(media.clone());
             }
         }
         let since_save = last_save.elapsed();
@@ -321,13 +365,25 @@ mod tests {
     }
 
     fn run(work: impl FnOnce(&mpsc::SyncSender<Work>) + Send + 'static) -> Vec<Sent> {
+        let (analyzer, _media) = mpsc::channel();
+        run_with(analyzer, work, |update| match update {
+            Update::State(view) => Sent::State(view.revision),
+            Update::Progress(progress) => Sent::Progress(progress.state_revision),
+            Update::Notice(notice) => Sent::Notice(notice),
+        })
+    }
+
+    fn run_with<S>(
+        analyzer: mpsc::Sender<String>,
+        work: impl FnOnce(&mpsc::SyncSender<Work>) + Send + 'static,
+        record: impl Fn(Update) -> S,
+    ) -> Vec<S> {
         let directory = std::env::temp_dir().join(format!(
             "reel-worker-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let (sender, receiver) = mpsc::sync_channel(256);
-        let (analyzer, _media) = mpsc::channel();
         let sent = RefCell::new(Vec::new());
         let feeder = std::thread::spawn(move || {
             work(&sender);
@@ -338,15 +394,9 @@ mod tests {
         run_player(
             Player::new(SilentMpv, directory.join("preferences.json")),
             receiver,
-            |update| {
-                sent.borrow_mut().push(match update {
-                    Update::State(view) => Sent::State(view.revision),
-                    Update::Progress(progress) => Sent::Progress(progress.state_revision),
-                    Update::Notice(notice) => Sent::Notice(notice),
-                })
-            },
+            |update| sent.borrow_mut().push(record(update)),
             Vec::new(),
-            analyzer,
+            Analyzer::new(analyzer, std::thread::spawn(|| ())),
         );
         feeder.join().unwrap();
         let _ = std::fs::remove_dir_all(directory);
@@ -369,6 +419,75 @@ mod tests {
             .collect();
         assert_eq!(states.last(), Some(&&Sent::State(100)), "{sent:?}");
         assert!(states.len() <= 10, "{sent:?}");
+    }
+
+    #[test]
+    fn a_snapshot_carries_the_queue_only_after_it_changed() {
+        let (analyzer, _media) = mpsc::channel();
+        let settle = || std::thread::sleep(Duration::from_millis(60));
+        let sent = run_with(
+            analyzer,
+            move |sender| {
+                let queue = json!([{"id": 1, "filename": "a.mkv"}]);
+                for (name, data) in [("playlist", queue), ("speed", json!(2.0))] {
+                    sender.send(changed(name, data)).unwrap();
+                    settle();
+                }
+                let (reply, answer) = mpsc::channel();
+                sender
+                    .send(Work::Snapshot(LegacyPreferences::default(), reply))
+                    .unwrap();
+                let view = answer.recv().unwrap().unwrap();
+                assert!(!view.queue_omitted && view.state.playlist.len() == 1);
+            },
+            |update| match update {
+                Update::State(view) => Some((view.queue_omitted, view.state.playlist.len())),
+                Update::Progress(_) | Update::Notice(_) => None,
+            },
+        );
+        let sent: Vec<_> = sent.into_iter().flatten().collect();
+        assert_eq!(sent, [(false, 1), (true, 0), (true, 0)]);
+    }
+
+    #[test]
+    fn closing_waits_until_the_analysis_stopped() {
+        let (media, stopping) = mpsc::channel::<String>();
+        let (stopped, analysis) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            assert!(stopping.recv().is_err());
+            std::thread::sleep(Duration::from_millis(50));
+            stopped.send(()).unwrap();
+        });
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (reply, closed) = mpsc::channel();
+        sender.send(Work::Shutdown(reply)).unwrap();
+        run_player(
+            Player::new(SilentMpv, std::env::temp_dir().join("reel-closing.json")),
+            receiver,
+            |_| (),
+            Vec::new(),
+            Analyzer::new(media, thread),
+        );
+        assert!(closed.recv().is_ok() && analysis.try_recv().is_ok());
+    }
+
+    #[test]
+    fn analysis_waits_until_the_media_plays() {
+        let (analyzer, media) = mpsc::channel();
+        run_with(
+            analyzer,
+            move |sender| {
+                let event = |name: &str| Work::Event(json!({ "event": name }));
+                sender.send(event("start-file")).unwrap();
+                sender.send(changed("path", json!("a.mkv"))).unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+                assert!(media.try_recv().is_err());
+                sender.send(event("playback-restart")).unwrap();
+                let analyzed = media.recv_timeout(Duration::from_secs(5));
+                assert_eq!(analyzed.as_deref(), Ok("a.mkv"));
+            },
+            |_| (),
+        );
     }
 
     #[test]

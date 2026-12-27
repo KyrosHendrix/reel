@@ -4,12 +4,13 @@ mod job;
 mod player;
 mod worker;
 
-use player::{Action, LegacyPreferences, Player, View};
+use player::{Action, LegacyPreferences, Player, Transport, View};
+use serde_json::json;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::{mpsc, Arc, Mutex, TryLockError};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent, Wry};
@@ -18,7 +19,8 @@ use worker::{pump_events, run_player, Conn, Reply, Update, Work};
 
 struct Engine {
     sender: mpsc::SyncSender<Work>,
-    child: Arc<Mutex<Child>>,
+    child: Arc<OnceLock<Mutex<Child>>>,
+    window: mpsc::Sender<isize>,
 }
 
 fn connect(pipe: &str, child: &Mutex<Child>) -> Result<Conn, String> {
@@ -71,94 +73,116 @@ fn cannot_start(app: &AppHandle, quiet: bool, error: &str) {
         .show(move |_| handle.exit(1));
 }
 
+fn mpv_executable(app: &AppHandle) -> PathBuf {
+    let bundled = app
+        .path()
+        .resource_dir()
+        .map(|dir| dir.join("mpv").join("mpv.exe"));
+    bundled
+        .ok()
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| "mpv".into())
+}
+
+fn config_directory(app: &AppHandle) -> Result<PathBuf, String> {
+    match std::env::var_os("REEL_CONFIG_DIR") {
+        Some(directory) => Ok(directory.into()),
+        None => app.path().app_config_dir().map_err(|e| e.to_string()),
+    }
+}
+
+fn launch_mpv(
+    app: &AppHandle,
+    exe: &Path,
+    config_root: &Path,
+    pipe: &str,
+) -> Result<Child, String> {
+    let config = config_root.join("mpv");
+    std::fs::create_dir_all(&config).map_err(|e| e.to_string())?;
+    let shots = app.path().picture_dir().unwrap_or_else(|_| config.clone());
+    let mut command = Command::new(exe);
+    if std::env::var_os("REEL_CONFIG_DIR").is_some() {
+        command.arg(format!(
+            "--watch-later-directory={}",
+            config.join("watch_later").display()
+        ));
+    }
+    let child = command
+        .arg(format!("--input-ipc-server={pipe}"))
+        .arg(format!("--config-dir={}", config.display()))
+        .arg(format!("--screenshot-directory={}", shots.display()))
+        .args([
+            "--idle=yes",
+            "--force-window=no",
+            "--keep-open=yes",
+            "--osc=no",
+            "--osd-level=0",
+            "--osd-bar=no",
+            "--input-default-bindings=no",
+            "--input-vo-keyboard=no",
+            "--input-cursor=no",
+            "--cursor-autohide=no",
+            "--vo=gpu-next",
+            "--hwdec=auto-safe",
+            "--volume-max=150",
+            "--sub-auto=fuzzy",
+            "--sub-margin-y=36",
+            "--watch-later-options=start,sid,aid,sub-delay,audio-delay",
+            "--screenshot-template=%F %wH.%wM.%wS",
+        ])
+        .spawn()
+        .map_err(|e| format!("Could not start mpv ({}): {e}", exe.display()))?;
+    job::kill_with_reel(&child);
+    Ok(child)
+}
+
 impl Engine {
-    fn start(app: &tauri::App, quiet: bool) -> Result<Engine, String> {
-        let window = app
-            .get_webview_window("main")
-            .ok_or("main window missing")?;
-        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
-        let paths = app.path();
-        let bundled = paths
-            .resource_dir()
-            .map(|dir| dir.join("mpv").join("mpv.exe"));
-        let exe = bundled
-            .ok()
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| "mpv".into());
-        let config_override = std::env::var_os("REEL_CONFIG_DIR");
-        let config_root = config_override
-            .clone()
-            .map(PathBuf::from)
-            .map(Ok)
-            .unwrap_or_else(|| paths.app_config_dir().map_err(|e| e.to_string()))?;
-        let config = config_root.join("mpv");
-        std::fs::create_dir_all(&config).map_err(|e| e.to_string())?;
-        let shots = paths.picture_dir().unwrap_or_else(|_| config.clone());
-        let pipe = format!(r"\\.\pipe\reel-{}", std::process::id());
-
-        let mut command = Command::new(&exe);
-        if config_override.is_some() {
-            command.arg(format!(
-                "--watch-later-directory={}",
-                config.join("watch_later").display()
-            ));
-        }
-        let child = command
-            .arg(format!("--wid={hwnd}"))
-            .arg(format!("--input-ipc-server={pipe}"))
-            .arg(format!("--config-dir={}", config.display()))
-            .arg(format!("--screenshot-directory={}", shots.display()))
-            .args([
-                "--idle=yes",
-                "--force-window=yes",
-                "--keep-open=yes",
-                "--osc=no",
-                "--osd-level=0",
-                "--osd-bar=no",
-                "--input-default-bindings=no",
-                "--input-vo-keyboard=no",
-                "--input-cursor=no",
-                "--cursor-autohide=no",
-                "--vo=gpu-next",
-                "--hwdec=auto-safe",
-                "--volume-max=150",
-                "--sub-auto=fuzzy",
-                "--sub-margin-y=36",
-                "--watch-later-options=start,sid,aid,sub-delay,audio-delay",
-                "--screenshot-template=%F %wH.%wM.%wS",
-            ])
-            .spawn()
-            .map_err(|e| format!("Could not start mpv ({}): {e}", exe.display()))?;
-        job::kill_with_reel(&child);
-
-        let child = Arc::new(Mutex::new(child));
+    fn start(app: AppHandle, quiet: bool) -> Engine {
         let (sender, receiver) = mpsc::sync_channel(256);
-        let files = std::env::args_os()
-            .skip(1)
-            .filter(|argument| !argument.to_string_lossy().starts_with("--"))
-            .map(media_argument)
-            .collect();
-        let preferences_path = config_root.join("preferences.json");
-        let handle = app.handle().clone();
-        let events_sender = sender.clone();
-        let starting = child.clone();
+        let (window, window_ready) = mpsc::channel::<isize>();
+        let child = Arc::new(OnceLock::new());
+        let engine = Engine {
+            sender: sender.clone(),
+            child: child.clone(),
+            window,
+        };
         thread::spawn(move || {
-            let connections = connect(&pipe, &starting)
-                .and_then(|conn| connect(&pipe, &starting).map(|events| (conn, events)));
-            let (conn, events) = match connections {
-                Ok(connections) => connections,
+            let exe = mpv_executable(&app);
+            let pipe = format!(r"\\.\pipe\reel-{}", std::process::id());
+            let started = config_directory(&app).and_then(|config_root| {
+                let mpv = launch_mpv(&app, &exe, &config_root, &pipe)?;
+                let mpv = child.get_or_init(|| Mutex::new(mpv));
+                let conn = connect(&pipe, mpv)?;
+                let events = connect(&pipe, mpv)?;
+                Ok((config_root, conn, events))
+            });
+            let Ok(hwnd) = window_ready.recv() else {
+                return;
+            };
+            let started = started.and_then(|(config_root, mut conn, events)| {
+                conn.request(json!(["set_property", "wid", hwnd]))?;
+                Ok((config_root, conn, events))
+            });
+            let (config_root, conn, events) = match started {
+                Ok(started) => started,
                 Err(error) => {
                     let closing = receiver
                         .try_iter()
                         .any(|work| matches!(work, Work::Shutdown(_)));
                     if !closing {
-                        cannot_start(&handle, quiet, &error);
+                        cannot_start(&app, quiet, &error);
                     }
                     return;
                 }
             };
-            let markers_sender = events_sender.clone();
-            thread::spawn(move || pump_events(events, events_sender));
+            let files = std::env::args_os()
+                .skip(1)
+                .filter(|argument| !argument.to_string_lossy().starts_with("--"))
+                .map(media_argument)
+                .collect();
+            let preferences_path = config_root.join("preferences.json");
+            let markers_sender = sender.clone();
+            thread::spawn(move || pump_events(events, sender));
             let analyzer = player::markers::spawn_analyzer(
                 exe,
                 preferences_path.with_file_name("markers.json"),
@@ -171,16 +195,16 @@ impl Engine {
                 receiver,
                 move |update| {
                     let _ = match update {
-                        Update::State(view) => handle.emit("player-state", view),
-                        Update::Progress(progress) => handle.emit("player-progress", progress),
-                        Update::Notice(notice) => handle.emit("player-notice", notice),
+                        Update::State(view) => app.emit("player-state", view),
+                        Update::Progress(progress) => app.emit("player-progress", progress),
+                        Update::Notice(notice) => app.emit("player-notice", notice),
                     };
                 },
                 files,
                 analyzer,
             );
         });
-        Ok(Engine { sender, child })
+        engine
     }
 
     fn shutdown(&self) {
@@ -188,7 +212,10 @@ impl Engine {
         if self.sender.send(Work::Shutdown(reply)).is_ok() {
             let _ = receiver.recv_timeout(Duration::from_secs(3));
         }
-        let mut child = self.child.lock().unwrap();
+        let Some(child) = self.child.get() else {
+            return;
+        };
+        let mut child = child.lock().unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
@@ -311,34 +338,30 @@ fn main() {
             window.focus = false;
         }
     }
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(move |app| {
-            match Engine::start(app, quiet) {
-                Ok(engine) => {
-                    app.manage(engine);
-                }
-                Err(error) => cannot_start(app.handle(), quiet, &error),
-            }
+        .setup(|app| {
+            let window = app
+                .get_webview_window("main")
+                .ok_or("main window missing")?;
+            let hwnd = window.hwnd()?.0 as isize;
+            app.state::<Engine>().window.send(hwnd)?;
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.try_state::<Engine>().is_none() {
-                    return;
-                }
                 api.prevent_close();
                 let _ = window.hide();
                 let window = window.clone();
                 thread::spawn(move || {
-                    if let Some(engine) = window.try_state::<Engine>() {
-                        engine.shutdown();
-                    }
+                    window.state::<Engine>().shutdown();
                     let _ = window.destroy();
                 });
             }
         })
         .invoke_handler(tauri::generate_handler![player_action, player_snapshot])
-        .run(context)
+        .build(context)
         .expect("error while running Reel");
+    app.manage(Engine::start(app.handle().clone(), quiet));
+    app.run(|_, _| {});
 }

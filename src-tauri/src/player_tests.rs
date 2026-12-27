@@ -33,6 +33,11 @@ impl Transport for RecordingMpv {
             self.properties
                 .insert(command[1].as_str().unwrap().into(), command[2].clone());
         }
+        if command[0] == "cycle" {
+            let name = command[1].as_str().unwrap();
+            let on = self.properties.get(name) != Some(&json!(false));
+            self.properties.insert(name.into(), json!(!on));
+        }
         Ok(Value::Null)
     }
 }
@@ -1302,6 +1307,21 @@ fn relative_actions_start_from_the_live_value_when_an_older_event_arrives_late()
     assert_eq!(properties["mute"], json!(false));
     assert_eq!(properties["pause"], json!(true));
     assert_eq!(properties["speed"], json!(1.5));
+}
+
+#[test]
+fn pausing_sends_one_command_that_toggles_the_live_value() {
+    let mut p = player();
+    p.state.idle_active = false;
+    set_position(&mut p, 60.0, 120.0);
+    p.state.pause = false;
+    p.transport.properties.insert("pause".into(), json!(false));
+    p.dispatch(Action::TogglePause).unwrap();
+    assert_eq!(p.transport.commands, [json!(["cycle", "pause"])]);
+    assert!(p.view().state.pause);
+    p.transport.fail = Some("cycle".into());
+    assert!(p.dispatch(Action::TogglePause).is_err());
+    assert!(p.view().state.pause);
 }
 
 #[test]
