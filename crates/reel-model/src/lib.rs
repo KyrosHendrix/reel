@@ -190,26 +190,49 @@ impl Default for PlayerState {
 }
 
 impl PlayerState {
-    pub fn apply(&mut self, name: &str, value: Value) {
+    pub fn apply(&mut self, name: &str, value: Value) -> bool {
         let defaults = Self::default();
+        macro_rules! replace {
+            ($field:ident, $next:expr) => {{
+                let next = $next;
+                let changed = self.$field != next;
+                self.$field = next;
+                changed
+            }};
+        }
         macro_rules! set {
             ($field:ident) => {
-                self.$field = serde_json::from_value(value).unwrap_or(defaults.$field)
+                replace!(
+                    $field,
+                    serde_json::from_value(value).unwrap_or(defaults.$field)
+                )
             };
         }
+        let seconds = |value: Value| value.as_f64().filter(|v| *v >= 0.0).unwrap_or(0.0);
+        let repeat = |value: Value| {
+            if value.is_string() || value.is_boolean() || value.is_number() {
+                value
+            } else {
+                json!("no")
+            }
+        };
         match name {
             "path" => set!(path),
             "media-title" => set!(media_title),
-            "duration" => self.duration = value.as_f64().filter(|v| *v >= 0.0).unwrap_or(0.0),
-            "time-pos" => self.time_pos = value.as_f64().filter(|v| *v >= 0.0).unwrap_or(0.0),
-            "demuxer-cache-time" => {
-                self.demuxer_cache_time = value.as_f64().filter(|v| *v >= 0.0).unwrap_or(0.0)
-            }
+            "duration" => replace!(duration, seconds(value)),
+            "time-pos" => replace!(time_pos, seconds(value)),
+            "demuxer-cache-time" => replace!(demuxer_cache_time, seconds(value)),
             "pause" => set!(pause),
             "idle-active" => set!(idle_active),
             "volume" => set!(volume),
             "mute" => set!(mute),
-            "speed" => self.speed = value.as_f64().filter(|v| *v > 0.0).unwrap_or(1.0),
+            "speed" => replace!(
+                speed,
+                value
+                    .as_f64()
+                    .filter(|v| *v > 0.0)
+                    .unwrap_or(defaults.speed)
+            ),
             "track-list" => set!(track_list),
             "chapter-list" => set!(chapter_list),
             "playlist" => set!(playlist),
@@ -218,32 +241,24 @@ impl PlayerState {
             "audio-delay" => set!(audio_delay),
             "sub-delay" => set!(sub_delay),
             "panscan" => set!(panscan),
-            "video-aspect-override" => {
-                self.video_aspect_override = if value.is_null() {
+            "video-aspect-override" => replace!(
+                video_aspect_override,
+                if value.is_null() {
                     defaults.video_aspect_override
                 } else {
                     value
-                };
-            }
-            "video-rotate" => set!(video_rotate),
-            "loop-file" | "loop-playlist" => {
-                let value = if value.is_string() || value.is_boolean() || value.is_number() {
-                    value
-                } else {
-                    json!("no")
-                };
-                if name == "loop-file" {
-                    self.loop_file = value
-                } else {
-                    self.loop_playlist = value
                 }
-            }
-            "video-params" => {
-                self.video_params = serde_json::from_value::<VideoParams>(value)
+            ),
+            "video-rotate" => set!(video_rotate),
+            "loop-file" => replace!(loop_file, repeat(value)),
+            "loop-playlist" => replace!(loop_playlist, repeat(value)),
+            "video-params" => replace!(
+                video_params,
+                serde_json::from_value::<VideoParams>(value)
                     .ok()
                     .filter(|p| p.dw > 0.0 && p.dh > 0.0)
-            }
-            _ => {}
+            ),
+            _ => false,
         }
     }
 }

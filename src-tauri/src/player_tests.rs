@@ -5,6 +5,8 @@ use std::collections::HashMap;
 struct RecordingMpv {
     commands: Vec<Value>,
     properties: HashMap<String, Value>,
+    unavailable: Vec<&'static str>,
+    lists: Vec<String>,
     fail: Option<String>,
 }
 impl Transport for RecordingMpv {
@@ -12,7 +14,14 @@ impl Transport for RecordingMpv {
         if self.fail.as_deref() == command[0].as_str() {
             return Err("mpv rejected command".into());
         }
+        if command[0] == "loadlist" {
+            self.lists
+                .push(std::fs::read_to_string(command[1].as_str().unwrap()).unwrap());
+        }
         if command[0] == "get_property" {
+            if self.unavailable.iter().any(|name| command[1] == *name) {
+                return Err("property unavailable".into());
+            }
             return Ok(self
                 .properties
                 .get(command[1].as_str().unwrap())
@@ -749,8 +758,22 @@ fn selecting_another_entry_updates_resume_before_switching() {
         p.dispatch(Action::SelectQueue { id: 1 }).unwrap();
         assert_eq!(
             p.transport.commands,
-            [json!([command]), json!(["set_property", "playlist-pos", 1])]
+            [json!([command]), json!(["playlist-play-index", 1])]
         );
+    }
+}
+
+#[test]
+fn selecting_the_current_entry_starts_it_only_when_nothing_plays() {
+    for (idle, expected) in [
+        (false, vec![]),
+        (true, vec![json!(["playlist-play-index", 0])]),
+    ] {
+        let mut p = player();
+        set_queue(&mut p, 0, 2);
+        p.state.idle_active = idle;
+        p.dispatch(Action::SelectQueue { id: 0 }).unwrap();
+        assert_eq!(p.transport.commands, expected);
     }
 }
 
@@ -937,7 +960,7 @@ fn restart_uses_saved_order_and_active_occurrence_after_missing_paths() {
         json!(["loadfile", existing, "append"]),
         json!(["loadfile", existing, "append"]),
         json!(["loadfile", folder, "append"]),
-        json!(["set_property", "playlist-pos", 1]),
+        json!(["playlist-play-index", 1]),
         json!(["set_property", "pause", false]),
     ]));
     std::fs::remove_dir_all(directory).unwrap();
@@ -1189,7 +1212,8 @@ fn playlist_export_keeps_utf8_paths_order_duplicates_and_urls() {
 
 #[test]
 fn failed_resume_persistence_aborts_every_explicit_switch() {
-    let cases: Vec<(&str, Box<dyn FnOnce(&mut Player<RecordingMpv>)>)> = vec![
+    type Exercise = Box<dyn FnOnce(&mut Player<RecordingMpv>)>;
+    let cases: Vec<(&str, Exercise)> = vec![
         (
             "write-watch-later-config",
             Box::new(|p: &mut Player<RecordingMpv>| {
@@ -1250,4 +1274,198 @@ fn playback_events_and_actions_publish_newer_snapshots() {
     assert!(progress > initial);
     p.dispatch(Action::ToggleRemaining).unwrap();
     assert!(p.view().revision > progress);
+}
+
+#[test]
+fn relative_actions_start_from_the_live_value_when_an_older_event_arrives_late() {
+    let mut p = player();
+    p.state.idle_active = false;
+    let late = |p: &mut Player<RecordingMpv>, name: &str, data: Value| {
+        p.event(json!({"event":"property-change","name":name,"data":data}))
+            .unwrap();
+    };
+    for _ in 0..3 {
+        p.dispatch(Action::ChangeVolume { delta: 5.0 }).unwrap();
+        late(&mut p, "volume", json!(100.0));
+    }
+    p.dispatch(Action::ToggleMute).unwrap();
+    late(&mut p, "mute", json!(false));
+    p.dispatch(Action::ToggleMute).unwrap();
+    p.dispatch(Action::TogglePause).unwrap();
+    late(&mut p, "pause", json!(true));
+    p.dispatch(Action::TogglePause).unwrap();
+    p.dispatch(Action::StepSpeed { direction: 1 }).unwrap();
+    late(&mut p, "speed", json!(1.0));
+    p.dispatch(Action::StepSpeed { direction: 1 }).unwrap();
+    let properties = &p.transport.properties;
+    assert_eq!(properties["volume"], json!(115.0));
+    assert_eq!(properties["mute"], json!(false));
+    assert_eq!(properties["pause"], json!(true));
+    assert_eq!(properties["speed"], json!(1.5));
+}
+
+#[test]
+fn seeking_while_a_file_loads_reports_no_failure() {
+    let mut p = player();
+    p.state.idle_active = false;
+    p.state.time_pos = 600.0;
+    p.state.playlist = queue(0, 1);
+    p.transport.fail = Some("seek".into());
+    p.transport.unavailable = vec!["time-pos"];
+    for action in [
+        Action::Previous,
+        Action::SeekBy { delta: 5.0 },
+        Action::Seek {
+            fraction: 0.5,
+            exact: true,
+        },
+    ] {
+        assert_eq!(p.dispatch(action), Ok(None));
+    }
+    p.transport.unavailable = vec!["idle-active"];
+    assert!(p.dispatch(Action::SeekBy { delta: 5.0 }).is_err());
+}
+
+#[test]
+fn a_seek_made_while_a_file_loads_happens_when_playback_starts() {
+    let restart = || json!({"event":"playback-restart"});
+    let loading = || {
+        let mut p = player();
+        p.state.idle_active = false;
+        set_queue(&mut p, 0, 2);
+        p.transport.fail = Some("seek".into());
+        for fraction in [0.2, 0.5] {
+            let action = Action::Seek {
+                fraction,
+                exact: true,
+            };
+            assert_eq!(p.dispatch(action), Ok(None));
+        }
+        assert_eq!(p.dispatch(Action::SeekBy { delta: 5.0 }), Ok(None));
+        p.event(restart()).unwrap();
+        p
+    };
+    let ended = |id: i64| json!({"event":"end-file","reason":"error","playlist_entry_id":id});
+
+    let mut p = loading();
+    p.event(ended(9)).unwrap();
+    p.transport.fail = None;
+    p.event(restart()).unwrap();
+    p.event(restart()).unwrap();
+    assert_eq!(
+        p.transport.commands,
+        [
+            json!(["seek", 50.0, "absolute-percent+exact"]),
+            json!(["seek", 5.0, "relative+exact"])
+        ]
+    );
+
+    let mut another_entry = loading();
+    set_queue(&mut another_entry, 1, 2);
+    let mut failed = loading();
+    failed.event(ended(0)).unwrap();
+    let mut restarted = loading();
+    restarted.dispatch(Action::Previous).unwrap();
+    for mut p in [another_entry, failed, restarted] {
+        p.transport.fail = None;
+        p.event(restart()).unwrap();
+        assert!(!has_command(&p.transport.commands, "seek"));
+    }
+}
+
+#[test]
+fn previous_ignores_the_position_of_the_file_before_the_one_that_is_loading() {
+    let mut p = player();
+    p.state.idle_active = false;
+    p.state.time_pos = 600.0;
+    p.state.playlist = queue(1, 2);
+    p.transport.unavailable = vec!["time-pos"];
+    p.dispatch(Action::Previous).unwrap();
+    assert!(has_command(&p.transport.commands, "playlist-prev"));
+}
+
+#[test]
+fn seeking_without_a_known_duration_keeps_the_position() {
+    let mut p = player();
+    p.state.idle_active = false;
+    p.state.time_pos = 30.0;
+    assert_eq!(
+        p.dispatch(Action::SeekBy { delta: 5.0 }),
+        Ok(Some("0:35".into()))
+    );
+    assert_eq!(p.state.time_pos, 35.0);
+}
+
+#[test]
+fn many_files_join_the_queue_in_one_command_and_fall_back_to_single_loads() {
+    let folder = std::env::temp_dir();
+    let paths: Vec<String> = (0..50)
+        .map(|index| {
+            folder
+                .join(format!("#{index} 媒体.mkv"))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let open = |p: &mut Player<RecordingMpv>, paths: &[String], append: bool| {
+        p.dispatch(Action::OpenPaths {
+            paths: paths.to_vec(),
+            append,
+        })
+        .unwrap();
+        p.transport
+            .commands
+            .iter()
+            .filter(|command| command[0] == "loadfile")
+            .count()
+    };
+    let mut p = player();
+    assert_eq!(open(&mut p, &paths, true), 0);
+    assert_eq!(
+        p.transport.lists,
+        [format!("#EXTM3U\n{}\n", paths.join("\n"))]
+    );
+    let list = p.transport.commands[0][1].as_str().unwrap();
+    assert!(!Path::new(list).exists());
+
+    let mut replaced = player();
+    assert_eq!(open(&mut replaced, &paths, false), 1);
+    assert_eq!(replaced.transport.commands[0][1], json!(paths[0]));
+    assert_eq!(replaced.transport.lists[0].lines().count(), 50);
+
+    let mut refused = player();
+    refused.transport.fail = Some("loadlist".into());
+    assert_eq!(open(&mut refused, &paths, true), 50);
+
+    let mut relative = paths.clone();
+    relative[7] = "relative.mkv".into();
+    assert_eq!(open(&mut player(), &relative, true), 50);
+}
+
+#[test]
+fn subtitles_without_media_explain_what_to_do() {
+    let mut p = player();
+    p.transport.fail = Some("sub-add".into());
+    assert_eq!(
+        p.dispatch(Action::OpenPaths {
+            paths: vec!["captions.srt".into()],
+            append: false,
+        }),
+        Err("Open a video before you add subtitles".into())
+    );
+}
+
+#[test]
+fn repeated_property_values_publish_nothing_and_leave_preferences_clean() {
+    let mut p = player();
+    p.dispatch(Action::SetVolume { value: 40.0 }).unwrap();
+    p.save().unwrap();
+    let revision = p.revision();
+    for (name, data) in [("volume", json!(40.0)), ("mute", json!(false))] {
+        p.event(json!({"event":"property-change","name":name,"data":data}))
+            .unwrap();
+    }
+    assert_eq!(p.revision(), revision);
+    assert!(!p.dirty);
+    std::fs::remove_dir_all(p.preferences_path.parent().unwrap()).unwrap();
 }

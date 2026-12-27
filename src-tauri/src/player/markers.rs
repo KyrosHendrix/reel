@@ -431,41 +431,70 @@ fn shared_credits(own: &Print, other: &Print) -> Option<f64> {
     Some(span(own, shared.a, shared.len).0)
 }
 
-fn fft(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
+struct Fft {
+    swaps: Vec<(usize, usize)>,
+    stages: Vec<Vec<(f32, f32)>>,
+}
+
+impl Fft {
+    fn new(n: usize) -> Self {
+        let mut swaps = Vec::new();
+        let mut j = 0;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j |= bit;
+            if i < j {
+                swaps.push((i, j));
+            }
         }
-        j |= bit;
-        if i < j {
+        let mut stages = Vec::new();
+        let mut len = 2;
+        while len <= n {
+            let angle = -2.0 * std::f32::consts::PI / len as f32;
+            let (wr, wi) = (angle.cos(), angle.sin());
+            let mut twiddle = (1.0f32, 0.0f32);
+            stages.push(
+                (0..len / 2)
+                    .map(|_| {
+                        let (cr, ci) = twiddle;
+                        twiddle = (cr * wr - ci * wi, cr * wi + ci * wr);
+                        (cr, ci)
+                    })
+                    .collect(),
+            );
+            len <<= 1;
+        }
+        Self { swaps, stages }
+    }
+
+    fn run(&self, re: &mut [f32], im: &mut [f32]) {
+        for &(i, j) in &self.swaps {
             re.swap(i, j);
             im.swap(i, j);
         }
-    }
-    let mut len = 2;
-    while len <= n {
-        let angle = -2.0 * std::f32::consts::PI / len as f32;
-        let (wr, wi) = (angle.cos(), angle.sin());
-        for start in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0f32, 0.0f32);
-            for k in 0..len / 2 {
-                let (a, b) = (start + k, start + k + len / 2);
-                let tr = re[b] * cr - im[b] * ci;
-                let ti = re[b] * ci + im[b] * cr;
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
-                let next = cr * wr - ci * wi;
-                ci = cr * wi + ci * wr;
-                cr = next;
+        for twiddles in &self.stages {
+            let half = twiddles.len();
+            for (re, im) in re
+                .chunks_exact_mut(half * 2)
+                .zip(im.chunks_exact_mut(half * 2))
+            {
+                let (re_a, re_b) = re.split_at_mut(half);
+                let (im_a, im_b) = im.split_at_mut(half);
+                let pairs = re_a.iter_mut().zip(re_b).zip(im_a.iter_mut().zip(im_b));
+                for (((ra, rb), (ia, ib)), &(cr, ci)) in pairs.zip(twiddles) {
+                    let tr = *rb * cr - *ib * ci;
+                    let ti = *rb * ci + *ib * cr;
+                    *rb = *ra - tr;
+                    *ib = *ia - ti;
+                    *ra += tr;
+                    *ia += ti;
+                }
             }
         }
-        len <<= 1;
     }
 }
 
@@ -482,6 +511,7 @@ fn fingerprint(samples: &[f32]) -> Vec<Option<u32>> {
             (frequency * WINDOW as f64 / RATE as f64).round() as usize
         })
         .collect();
+    let fft = Fft::new(WINDOW);
     let mut re = vec![0.0; WINDOW];
     let mut im = vec![0.0; WINDOW];
     let mut previous: Option<[f32; BANDS - 1]> = None;
@@ -489,30 +519,32 @@ fn fingerprint(samples: &[f32]) -> Vec<Option<u32>> {
     for start in (0..=samples.len() - WINDOW).step_by(HOP) {
         let frame = &samples[start..start + WINDOW];
         let rms = (frame.iter().map(|x| x * x).sum::<f32>() / WINDOW as f32).sqrt();
-        for i in 0..WINDOW {
-            re[i] = frame[i] * hann[i];
-            im[i] = 0.0;
+        if rms <= SILENCE_RMS {
+            prints.push(None);
+            previous = None;
+            continue;
         }
-        fft(&mut re, &mut im);
-        let energy: Vec<f32> = edges
-            .windows(2)
-            .map(|edge| {
-                (edge[0]..edge[1])
-                    .map(|k| re[k] * re[k] + im[k] * im[k])
-                    .sum()
-            })
-            .collect();
+        for ((re, sample), window) in re.iter_mut().zip(frame).zip(&hann) {
+            *re = sample * window;
+        }
+        im.fill(0.0);
+        fft.run(&mut re, &mut im);
+        let mut energy = [0.0; BANDS];
+        for (energy, edge) in energy.iter_mut().zip(edges.windows(2)) {
+            *energy = (edge[0]..edge[1])
+                .map(|k| re[k] * re[k] + im[k] * im[k])
+                .sum();
+        }
         let mut difference = [0.0; BANDS - 1];
         for band in 0..BANDS - 1 {
             difference[band] = energy[band] - energy[band + 1];
         }
-        let print = previous.filter(|_| rms > SILENCE_RMS).map(|previous| {
+        prints.push(previous.map(|previous| {
             (0..BANDS - 1).fold(0u32, |bits, band| {
                 bits | (((difference[band] - previous[band]) > 0.0) as u32) << band
             })
-        });
-        prints.push(print);
-        previous = (rms > SILENCE_RMS).then_some(difference);
+        }));
+        previous = Some(difference);
     }
     prints
 }
@@ -524,24 +556,53 @@ struct Shared {
     len: usize,
 }
 
+const SCORE_STEP: usize = 4;
+
+struct Phases(Vec<(Vec<u32>, Vec<u32>)>);
+
+impl Phases {
+    fn of(frames: &[Option<u32>]) -> Self {
+        Self(
+            (0..SCORE_STEP)
+                .map(|phase| {
+                    frames
+                        .iter()
+                        .skip(phase)
+                        .step_by(SCORE_STEP)
+                        .map(|frame| frame.map_or((0, u32::MAX), |bits| (bits, 0)))
+                        .unzip()
+                })
+                .collect(),
+        )
+    }
+
+    fn from(&self, first: usize) -> (&[u32], &[u32]) {
+        let (bits, silent) = &self.0[first % SCORE_STEP];
+        let start = first / SCORE_STEP;
+        (&bits[start..], &silent[start..])
+    }
+}
+
+fn similar_frames(a: (&[u32], &[u32]), b: (&[u32], &[u32])) -> u32 {
+    let frames = a.0.iter().zip(a.1).zip(b.0.iter().zip(b.1));
+    frames
+        .map(|((x, x_silent), (y, y_silent))| {
+            u32::from((x ^ y | x_silent | y_silent).count_ones() <= SIMILAR_BITS)
+        })
+        .sum()
+}
+
 fn longest_shared(
     a: &[Option<u32>],
     b: &[Option<u32>],
     accept: impl Fn(&Shared) -> bool,
 ) -> Option<Shared> {
-    const STEP: usize = 4;
+    let (a_phases, b_phases) = (Phases::of(a), Phases::of(b));
     let mut scores: Vec<(isize, u32)> = (-(b.len() as isize) + 1..a.len() as isize)
         .map(|shift| {
-            let first = shift.max(0) as usize;
-            let last = (b.len() as isize + shift).min(a.len() as isize) as usize;
-            let hits = (first..last)
-                .step_by(STEP)
-                .filter(|&i| match (a[i], b[(i as isize - shift) as usize]) {
-                    (Some(x), Some(y)) => (x ^ y).count_ones() <= SIMILAR_BITS,
-                    _ => false,
-                })
-                .count() as u32;
-            (shift, hits)
+            let a_frames = a_phases.from(shift.max(0) as usize);
+            let b_frames = b_phases.from((-shift).max(0) as usize);
+            (shift, similar_frames(a_frames, b_frames))
         })
         .filter(|(_, hits)| *hits >= 16)
         .collect();

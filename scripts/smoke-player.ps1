@@ -103,4 +103,8 @@ try {
         }
     }
     Remove-Item -LiteralPath $mediaPath -ErrorAction SilentlyContinue
+    for ($attempt = 0; $attempt -lt 20 -and (Test-Path -LiteralPath $profilePath); $attempt++) {
+        Remove-Item -LiteralPath $profilePath -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $profilePath) { Start-Sleep -Milliseconds 250 }
+    }
 }

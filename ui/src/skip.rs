@@ -153,18 +153,19 @@ fn chapter_at(state: &PlayerState, time: f64) -> Option<ChapterAt<'_>> {
     let mut chapters: Vec<_> = state
         .chapter_list
         .iter()
-        .filter(|chapter| chapter.time.is_finite() && chapter.time >= 0.0)
+        .filter(|chapter| chapter.time.is_finite())
+        .map(|chapter| (chapter.time.max(0.0), chapter.title.as_deref()))
         .collect();
-    chapters.sort_by(|a, b| a.time.total_cmp(&b.time));
-    let index = chapters.iter().rposition(|chapter| chapter.time <= time)?;
-    let chapter = chapters[index];
+    chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let index = chapters.iter().rposition(|&(start, _)| start <= time)?;
+    let (start, title) = chapters[index];
     let next_start = chapters
         .get(index + 1)
-        .map(|next| next.time)
-        .filter(|&next| next > chapter.time && next < state.duration - 0.25);
+        .map(|&(next, _)| next)
+        .filter(|&next| next > start && next < state.duration - 0.25);
     Some(ChapterAt {
-        start: chapter.time,
-        title: chapter.title.as_deref(),
+        start,
+        title,
         next_start,
     })
 }
@@ -387,6 +388,31 @@ mod tests {
             playlist,
             ..PlayerState::default()
         }
+    }
+
+    #[test]
+    fn a_first_chapter_that_starts_just_before_zero_keeps_its_prompt() {
+        let state = state_with(
+            vec![chapter(-0.023, "Intro"), chapter(59.977, "Part 1")],
+            1200.0,
+            1,
+            0,
+        );
+
+        assert_eq!(
+            active_skip(&state, 0.0),
+            Some(SkipPrompt {
+                label: "Skip intro",
+                target: SkipTarget::Seek(59.977),
+            })
+        );
+        assert_eq!(
+            intro_from_current_chapter(&state, 5.0),
+            Some(IntroRange {
+                start: 0.0,
+                end: 59.977
+            })
+        );
     }
 
     #[test]
