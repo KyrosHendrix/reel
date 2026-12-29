@@ -2,12 +2,12 @@
 - `crates/reel-model` is shared by `src-tauri` (package `reel`) and `ui` (package `reel-ui`). Keep it free of dependencies on either, and keep those two independent of each other.
 - The four crates are separate Cargo projects with no workspace. Pass `--manifest-path` from the repository root. `crates/reel-verify` holds the native developer tools and depends on none of the others.
 - `main` is the only long-lived branch. Create each branch from `main`, merge it straight into `main`, then delete it. Do not create a `dev` branch.
-- There is no CI. The checks under Checks run only when you run them.
+- The Release Reel workflow builds and signs main pushes. The checks under Checks still run locally only.
 - `README.md` owns build, run, and user data instructions. `docs/rust-player.md` owns the interface contract and playback ownership. `GLOSSARY.md` owns domain terms, and `docs/adr/` owns decisions.
 - `docs/records/` and `docs/spec/` are ignored by Git and exist only on the owner's machine. Do not link to either from tracked files. `docs/records/` holds past migration, benchmark, and experiment logs; do not rewrite their results to match current code. `docs/spec/` describes planned work, not current behavior.
 - Use the terms in `GLOSSARY.md` for new names, tests, interface text, and documentation. Existing identifiers and interface text may predate it, such as mpv's `playlist` for the Queue. Rename them only when the task asks. Update the glossary when a domain term is added or changes meaning.
 - Read the relevant ADRs before changing the interface stack or playback ownership. Do not reverse a recorded decision without saying so.
-- Bump Reel's application version when shipping an update. Keep `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and the `reel` package entry in `src-tauri/Cargo.lock` in sync.
+- The release workflow adds its run number to the source patch version. Keep the workflow identity stable and never lower the source version. Keep `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and the `reel` package entry in `src-tauri/Cargo.lock` in sync.
 - `src-tauri/mpv/` comes from `scripts/fetch-mpv.ps1`, which downloads the latest upstream release. `dist/` and `src-tauri/gen/` are generated. Do not hand-edit any of them.
 - Update this file in the same change that makes one of its rules wrong or adds a convention future agents need.
 

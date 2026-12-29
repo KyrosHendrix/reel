@@ -1,0 +1,67 @@
+name: Release Reel
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: reel-main-release
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare build tools and mpv
+        run: |
+          rustup target add wasm32-unknown-unknown
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          function Install-Tool($url, $hash, $exe) {
+            $zip = "$env:RUNNER_TEMP/$exe.zip"
+            Invoke-WebRequest $url -OutFile $zip
+            if ((Get-FileHash $zip).Hash -ne $hash) { throw "Invalid checksum for $exe" }
+            tar -xf $zip -C "$HOME/.cargo/bin" $exe
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          Install-Tool 'https://github.com/trunk-rs/trunk/releases/download/v0.22.3/trunk-x86_64-pc-windows-msvc.zip' '6ad38793f25fc47ca1c7c9722a944b0708a9faaa2207b1e51dc37d31476545ac' 'trunk.exe'
+          Install-Tool 'https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.1/cargo-tauri-x86_64-pc-windows-msvc.zip' 'b4ecddd30c3150e0c9ca829a2b65d8c56e03adfb94bb9bb2437cafb2c0b32f3c' 'cargo-tauri.exe'
+          ./scripts/fetch-mpv.ps1
+      - name: Build installer
+        run: |
+          $base = [version](Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $version = "$($base.Major).$($base.Minor).$($base.Build + [int]$env:GITHUB_RUN_NUMBER)"
+          "VERSION=$version" >> $env:GITHUB_ENV
+          @{ version = $version } | ConvertTo-Json | Set-Content "$env:RUNNER_TEMP/version.json"
+          cargo tauri build --ci --config "$env:RUNNER_TEMP/version.json"
+      - name: Sign installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
+          cargo tauri signer sign --app-version $env:VERSION "src-tauri/target/release/bundle/nsis/Reel_$($env:VERSION)_x64-setup.exe"
+      - name: Publish update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ((gh api "repos/$env:GITHUB_REPOSITORY/commits/main" --jq .sha) -ne $env:GITHUB_SHA) { throw 'Not the current main commit' }
+          $tag = "v$env:VERSION"
+          $file = "Reel_$($env:VERSION)_x64-setup.exe"
+          $installer = "src-tauri/target/release/bundle/nsis/$file"
+          @{
+            version = $env:VERSION
+            platforms = @{
+              'windows-x86_64' = @{
+                url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$file"
+                signature = (Get-Content "$installer.sig" -Raw).Trim()
+              }
+            }
+          } | ConvertTo-Json -Depth 4 | Set-Content latest.json
+          gh release create $tag $installer latest.json --target $env:GITHUB_SHA --title "Reel $env:VERSION" --latest

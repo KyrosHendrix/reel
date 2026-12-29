@@ -2,6 +2,7 @@
 
 mod job;
 mod player;
+mod updates;
 mod worker;
 
 use player::{Action, LegacyPreferences, Player, View};
@@ -313,10 +314,14 @@ fn main() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             match Engine::start(app, quiet) {
                 Ok(engine) => {
                     app.manage(engine);
+                    if !cfg!(debug_assertions) && !quiet {
+                        updates::start(app.handle());
+                    }
                 }
                 Err(error) => cannot_start(app.handle(), quiet, &error),
             }
@@ -333,6 +338,7 @@ fn main() {
                 thread::spawn(move || {
                     if let Some(engine) = window.try_state::<Engine>() {
                         engine.shutdown();
+                        updates::install(window.app_handle());
                     }
                     let _ = window.destroy();
                 });
