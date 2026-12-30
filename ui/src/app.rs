@@ -81,7 +81,7 @@ pub enum Msg {
     Pin,
     Window(&'static str),
     WindowState(bool, bool),
-    Fit(String, Option<WindowFit>),
+    Fit(Option<WindowFit>),
     Scrub(f64, bool),
     SurfaceDown(PointerEvent),
     SurfaceMove(PointerEvent),
@@ -122,6 +122,7 @@ pub struct App {
     scrub: Option<f64>,
     scrub_request: Option<u64>,
     fitted: Option<String>,
+    fitting: bool,
     window_fit: Option<WindowFit>,
     margin: f64,
     controls_margin: Option<f64>,
@@ -173,13 +174,9 @@ async fn fit_window(last: Option<WindowFit>, aspect: f64) -> Result<Option<Windo
         f64::from(screen.avail_width().unwrap_or(1920)) * 0.92,
         f64::from(screen.avail_height().unwrap_or(1080)) * 0.92,
     );
-    let current_width = window()
-        .inner_width()
-        .ok()
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1120.0);
-    let fit = WindowFit::new(last, current_width, aspect, max);
     let before: Size = bridge::window("innerSize", json!([])).await?;
+    let current_width = before.width / window().device_pixel_ratio();
+    let fit = WindowFit::new(last, current_width, aspect, max);
     bridge::window::<()>(
         "setSize",
         json!([{ "width": fit.width, "height": fit.height }]),
@@ -273,28 +270,29 @@ impl App {
             document().set_title(&title);
             Self::window_request(ctx, "setTitle", json!([title]));
         }
-        if !self.fullscreen {
-            if let (Some(path), Some(aspect)) =
-                (&self.view.state.path, self.view.state.recorded_aspect())
-            {
-                if self.fitted.as_ref() != Some(path) {
-                    self.fitted = Some(path.clone());
-                    let path = path.clone();
-                    let last = self.window_fit;
-                    let link = ctx.link().clone();
-                    spawn_local(async move {
-                        let fit = fit_window(last, aspect).await.unwrap_or_else(|error| {
-                            link.send_message(Msg::Notice(format!(
-                                "Could not fit the window: {error}"
-                            )));
-                            None
-                        });
-                        link.send_message(Msg::Fit(path, fit));
-                    });
-                }
-            }
-        }
+        self.fit(ctx);
         true
+    }
+
+    fn fit(&mut self, ctx: &Context<Self>) {
+        let state = &self.view.state;
+        let (Some(path), Some(aspect)) = (&state.path, state.recorded_aspect()) else {
+            return;
+        };
+        if self.fullscreen || self.fitting || self.fitted.as_ref() == Some(path) {
+            return;
+        }
+        self.fitted = Some(path.clone());
+        self.fitting = true;
+        let last = self.window_fit;
+        let link = ctx.link().clone();
+        spawn_local(async move {
+            let fit = fit_window(last, aspect).await.unwrap_or_else(|error| {
+                link.send_message(Msg::Notice(format!("Could not fit the window: {error}")));
+                None
+            });
+            link.send_message(Msg::Fit(fit));
+        });
     }
 
     fn wake(&mut self) -> bool {
@@ -678,6 +676,7 @@ impl Component for App {
             scrub: None,
             scrub_request: None,
             fitted: None,
+            fitting: false,
             window_fit: None,
             margin: -1.0,
             controls_margin: None,
@@ -706,7 +705,7 @@ impl Component for App {
                     | Msg::Resize
                     | Msg::Wake
                     | Msg::WindowState(_, _)
-                    | Msg::Fit(..)
+                    | Msg::Fit(_)
                     | Msg::Key(_)
                     | Msg::Cinema
             )
@@ -900,11 +899,11 @@ impl Component for App {
                 }
                 self.wake();
             }
-            Msg::Fit(path, fit) => {
+            Msg::Fit(fit) => {
                 self.window_fit = fit.or(self.window_fit);
-                if self.view.state.path.as_ref() != Some(&path) {
-                    self.fitted = None;
-                }
+                self.fitting = false;
+                self.fit(ctx);
+                return false;
             }
             Msg::Scrub(value, exact) => {
                 if self.view.state.duration > 0.0 {
