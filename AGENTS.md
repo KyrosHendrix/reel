@@ -39,7 +39,7 @@
 ## Adding actions and mpv properties
 
 - Add an action to `Action` in `crates/reel-model/src/lib.rs`, then handle it in `Player::dispatch`. `dispatch` ends in `_ => {}`, so a missing arm compiles and silently does nothing. Add a test that proves the arm runs.
-- Before an action that toggles or steps a value, call `refresh` for that property. The copy in `PlayerState` can be older than a quick series of actions. `TogglePause` skips it only while media plays away from its end: one `cycle` lets mpv use its live value and pauses sooner.
+- Before an action that toggles or steps a value, call `refresh` for that property. The copy in `PlayerState` can be older than a quick series of actions. `TogglePause` skips it away from the end of the media: one `cycle` lets mpv use its live value and pauses sooner. For that check, `Player::seek` and `SeekBy` put the new position in `PlayerState` at once.
 - Send commands that do not depend on each other through `request_all`. Each `request` waits for its own answer from mpv.
 - An action that needs a native dialog is resolved in `player_action` before it reaches the worker.
 - Space and Enter activate a focused button, and a focused slider keeps its keys, only after Tab navigation. After a pointer press, every shortcut applies, so focus a mouse action leaves behind cannot swallow a shortcut.

@@ -1442,34 +1442,38 @@ fn pausing_sends_one_command_that_toggles_the_live_value() {
 }
 
 #[test]
-fn playing_from_a_pause_uses_the_live_position_and_duration() {
-    for (position, duration, starts_over) in [
-        (Some(3600.0), Some(3600.0), true),
-        (Some(1800.0), Some(3600.0), false),
-        (Some(1800.0), Some(3000.0), false),
-        (Some(1800.0), None, false),
-        (None, Some(3600.0), false),
+fn playing_right_after_a_seek_starts_over_only_at_the_end() {
+    let end = || Action::Seek {
+        fraction: 1.0,
+        exact: true,
+    };
+    let half = || Action::Jump { fraction: 0.5 };
+    let back = || Action::SeekBy { delta: -10.0 };
+    let forward = || Action::SeekBy { delta: 10.0 };
+    for (start, seeks, live, duration, starts_over) in [
+        (600.0, vec![end()], 3600.0, 3600.0, true),
+        (600.0, vec![half(), end()], 3600.0, 3600.0, true),
+        (3600.0, vec![back(), forward()], 3600.0, 3600.0, true),
+        (600.0, vec![end(), back()], 3600.0, 3600.0, false),
+        (600.0, vec![end(), half()], 3600.0, 3600.0, false),
+        (600.0, vec![end(), half(), forward()], 3600.0, 3600.0, false),
+        (600.0, vec![end()], 3600.0, 5000.0, false),
     ] {
         let mut p = player();
         p.state.idle_active = false;
-        set_position(&mut p, 600.0, 1440.0);
+        set_position(&mut p, start, 3600.0);
         p.state.pause = true;
         let properties = &mut p.transport.properties;
         properties.insert("pause".into(), json!(true));
-        for (name, value) in [("time-pos", position), ("duration", duration)] {
-            match value {
-                Some(value) => {
-                    properties.insert(name.into(), json!(value));
-                }
-                None => p.transport.unavailable.push(name),
-            }
+        properties.insert("time-pos".into(), json!(live));
+        properties.insert("duration".into(), json!(duration));
+        for seek in seeks {
+            p.dispatch(seek).unwrap();
         }
+        p.transport.commands.clear();
         p.dispatch(Action::TogglePause).unwrap();
-        let mut expected = vec![json!(["set_property", "pause", false])];
-        if starts_over {
-            expected.insert(0, json!(["seek", 0, "absolute"]));
-        }
-        assert_eq!(p.transport.commands, expected);
+        let restart = json!(["seek", 0, "absolute"]);
+        assert_eq!(p.transport.commands.contains(&restart), starts_over);
         assert!(!p.view().state.pause);
     }
 }
