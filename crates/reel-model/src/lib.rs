@@ -129,6 +129,8 @@ pub struct QueueEntry {
 pub struct VideoParams {
     pub dw: f64,
     pub dh: f64,
+    #[serde(default)]
+    pub rotate: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -193,6 +195,16 @@ impl Default for PlayerState {
 }
 
 impl PlayerState {
+    pub fn recorded_aspect(&self) -> Option<f64> {
+        let params = self.video_params.as_ref()?;
+        let recorded = params.rotate - i64::from(self.video_rotate);
+        Some(if recorded.rem_euclid(180) == 90 {
+            params.dh / params.dw
+        } else {
+            params.dw / params.dh
+        })
+    }
+
     pub fn apply(&mut self, name: &str, value: Value) -> bool {
         let defaults = Self::default();
         macro_rules! replace {
