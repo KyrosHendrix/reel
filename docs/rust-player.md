@@ -16,7 +16,7 @@ The interface shows Play or Pause at once when a person presses it, and returns 
 
 One worker owns the mpv command connection, playback state, and persisted preferences. Commands and mpv events enter its bounded mailbox. The event reader has a separate mpv pipe because reads and writes on one pipe block each other.
 
-Reel starts mpv on the worker's thread before it creates the window, so neither waits for the other. mpv starts without a video window. The worker sets `wid` when the window exists, opens the Media, and only then sets `force-window`, because mpv answers nothing while it creates its graphics device. Actions sent earlier wait in the mailbox.
+Reel starts mpv on the worker's thread before it creates the window, so neither waits for the other. mpv starts without a video window. The worker sets `wid` when the window exists, opens the Media, and only then sets `force-window`, because mpv answers nothing while it creates its graphics device. Without Media at startup, mpv creates that window only when the first file plays, so the interface covers the desktop until mpv reports `vo-configured`. Actions sent earlier wait in the mailbox.
 
 One file load makes mpv report many properties. The worker collects them for up to 16 ms and sends one snapshot. Progress updates carry only the position and buffered time, and apply on top of the snapshot with the same revision. The worker saves changed data when 300 ms pass without an action, or after 2 seconds at most.
 

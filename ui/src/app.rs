@@ -1113,6 +1113,8 @@ impl Component for App {
                     </section>
                 } else if !has_video {
                     <section id="audio"><Icon name="music"/><p>{&clean_title}</p></section>
+                } else if !state.vo_configured {
+                    <div id="video-pending"/>
                 }
                 if !self.cinema {
                     <div id="playback-scrim" data-player-chrome=""/>

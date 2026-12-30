@@ -26,6 +26,7 @@ pub const OBSERVED: &[&str] = &[
     "paused-for-cache",
     "demuxer-cache-time",
     "video-params",
+    "vo-configured",
     "audio-delay",
     "sub-delay",
     "panscan",

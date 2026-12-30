@@ -575,6 +575,17 @@ fn migration_applies_preferences_even_when_the_first_save_fails() {
 }
 
 #[test]
+fn the_view_says_whether_mpv_has_a_video_output() {
+    let mut p = player();
+    assert!(OBSERVED.contains(&"vo-configured"));
+    for (value, configured) in [(json!(true), true), (Value::Null, false)] {
+        p.event(json!({"event":"property-change","name":"vo-configured","data":value}))
+            .unwrap();
+        assert_eq!(p.view().state.vo_configured, configured);
+    }
+}
+
+#[test]
 fn malformed_mpv_properties_are_normalized_at_the_boundary() {
     let mut p = player();
     for (name, value) in [

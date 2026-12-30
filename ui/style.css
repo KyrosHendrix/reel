@@ -40,6 +40,7 @@ kbd { border-radius: 4px; background: #ffffff12; padding: 2px 5px; font: 11px "S
 }
 #app:has(#playback-title) { --playback-title-height: 32px; }
 #empty, #audio { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding-bottom: 80px; background: #141416; }
+#video-pending { position: absolute; inset: 0; background: #000; pointer-events: none; }
 #empty { --muted: #a3a3aa; }
 #empty img { width: 72px; height: 72px; margin-bottom: 8px; }
 #empty h1 { font-size: 23px; font-weight: 600; letter-spacing: -.5px; }
