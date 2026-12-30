@@ -1235,7 +1235,7 @@ fn queue_panel(props: &QueueProps) -> Html {
                     list.set_scroll_top(hidden.ceil() as i32);
                 }
             }
-            scroll.set(queue_scroll(&list));
+            show_rows(&list, &scroll);
         });
     }
     {
@@ -1245,7 +1245,7 @@ fn queue_panel(props: &QueueProps) -> Html {
             let watched = list.cast::<Element>().map(|list| {
                 let measured = list.clone();
                 let resized = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
-                    scroll.set(queue_scroll(&measured))
+                    show_rows(&measured, &scroll)
                 });
                 let observer =
                     web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()).unwrap();
@@ -1264,7 +1264,7 @@ fn queue_panel(props: &QueueProps) -> Html {
         let scroll = scroll.clone();
         Callback::from(move |_: Event| {
             if let Some(list) = list.cast::<Element>() {
-                scroll.set(queue_scroll(&list));
+                show_rows(&list, &scroll);
             }
         })
     };
@@ -1329,7 +1329,7 @@ fn queue_panel(props: &QueueProps) -> Html {
                 <button class="secondary" onclick={props.on_action.reform(|_| Action::CycleRepeat)}>{props.repeat}</button>
                 <button class="secondary" onclick={props.on_action.reform(|_| Action::OpenFiles { append: true, subtitles: false })}>{"Add"}</button>
             </header>
-            <div key="queue" class="queue-scroll" ref={list} {onscroll}><ol style={spacing}>{for rows.map(|index| {
+            <div key="queue" class="queue-scroll" tabindex="-1" ref={list} {onscroll}><ol style={spacing}>{for rows.map(|index| {
                 let entry = &props.entries[index];
                 html! {
                     <QueueRow key={entry.id} entry={entry.clone()} {index} {total}
@@ -1352,6 +1352,23 @@ fn row_height(list: &Element) -> f64 {
         .map(|row| row.get_bounding_client_rect().height())
         .filter(|height| *height > 0.0)
         .unwrap_or(32.0)
+}
+
+fn show_rows(list: &Element, scroll: &UseStateHandle<QueueScroll>) {
+    let next = queue_scroll(list);
+    if focused_row(list).is_some_and(|(index, total)| !next.rendered(total).contains(&index)) {
+        if let Some(list) = list.dyn_ref::<HtmlElement>() {
+            let _ = list.focus();
+        }
+    }
+    scroll.set(next);
+}
+
+fn focused_row(list: &Element) -> Option<(usize, usize)> {
+    let row = document().active_element()?.closest("li").ok()??;
+    let number = |name| row.get_attribute(name)?.parse::<usize>().ok();
+    let position = number("aria-posinset").filter(|_| list.contains(Some(&row)))?;
+    Some((position.checked_sub(1)?, number("aria-setsize")?))
 }
 
 fn queue_scroll(list: &Element) -> QueueScroll {

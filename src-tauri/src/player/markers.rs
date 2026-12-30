@@ -213,7 +213,15 @@ fn markers_for(
         intro_dismissed: previous.is_some_and(same_file),
         ..markers
     };
-    let found = |markers: &Markers| found_intro(identified(markers.clone()));
+    let ignored_since = || {
+        let stored: BTreeMap<String, Markers> = read_json_or_default(store).unwrap_or_default();
+        stored.get(media).is_some_and(same_file)
+    };
+    let found = |markers: &Markers| {
+        let mut markers = identified(markers.clone());
+        markers.intro_dismissed |= ignored_since();
+        found_intro(markers);
+    };
     let (markers, complete) = analyze(mpv, path, &partners, &known, prints, &found, cancelled)?;
     if cancelled() {
         return None;
@@ -225,8 +233,7 @@ fn markers_for(
             entries.insert(media.to_string(), markers.clone());
         });
     } else {
-        let stored: BTreeMap<String, Markers> = read_json_or_default(store).unwrap_or_default();
-        markers.intro_dismissed |= stored.get(media).is_some_and(same_file);
+        markers.intro_dismissed |= ignored_since();
     }
     let compared = markers.matched.is_none() && !markers.intro_dismissed;
     if let (Some(show), Some(range), true) = (show, markers.intro, compared && complete) {
@@ -1423,6 +1430,38 @@ mod tests {
         assert_intro(&early.borrow()[0], 25.0);
         assert_intro(&result, 25.0);
         assert!(!shelf.root.join("markers.json").exists());
+    }
+
+    #[test]
+    fn an_intro_ignored_during_the_analysis_is_not_reported_early() {
+        let mut shelf = Shelf::new("ignored-early");
+        let first = shelf.add("Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        shelf.add("Show.S01E02.mkv", &with_theme(3, 7, 45.0));
+        shelf.prints.recent.retain(|(_, tail, _)| !tail);
+        let store = shelf.root.join("markers.json");
+        let own = stamp(Path::new(&first)).unwrap();
+        let ignore = || {
+            let ignored = Markers {
+                size: own.size,
+                modified: own.modified,
+                intro_dismissed: true,
+                ..Markers::default()
+            };
+            write_json(&store, &BTreeMap::from([(first.clone(), ignored)])).unwrap();
+            false
+        };
+        let early = RefCell::new(Vec::new());
+        let result = markers_for(
+            &shelf.root.join("no-mpv.exe"),
+            &store,
+            &first,
+            &mut shelf.prints,
+            &|markers| early.borrow_mut().push(markers),
+            &ignore,
+        )
+        .unwrap();
+        assert!(early.borrow()[0].intro_dismissed);
+        assert!(result.intro_dismissed);
     }
 
     #[test]
