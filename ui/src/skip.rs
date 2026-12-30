@@ -66,7 +66,9 @@ pub fn active_skip_with_markers(
 
 pub(crate) fn has_labeled_intro(state: &PlayerState) -> bool {
     state.chapter_list.iter().any(|chapter| {
-        segment_at(state, chapter.time).is_some_and(|(kind, _)| kind == SegmentKind::Intro)
+        chapter.time.is_finite()
+            && segment_at(state, chapter.time.max(0.0))
+                .is_some_and(|(kind, _)| kind == SegmentKind::Intro)
     })
 }
 
@@ -411,6 +413,33 @@ mod tests {
             Some(IntroRange {
                 start: 0.0,
                 end: 59.977
+            })
+        );
+    }
+
+    #[test]
+    fn a_labeled_intro_just_before_zero_overrides_a_detected_intro() {
+        let state = state_with(
+            vec![chapter(-0.023, "Intro"), chapter(59.977, "Part 1")],
+            1200.0,
+            1,
+            0,
+        );
+        let detected = Markers {
+            detected_intro: Some(IntroRange {
+                start: 30.0,
+                end: 95.0,
+            }),
+            ..Markers::default()
+        };
+
+        assert!(has_labeled_intro(&state));
+        assert_eq!(active_skip_with_markers(&state, 70.0, detected), None);
+        assert_eq!(
+            active_skip_with_markers(&state, 40.0, detected),
+            Some(SkipPrompt {
+                label: "Skip intro",
+                target: SkipTarget::Seek(59.977),
             })
         );
     }
