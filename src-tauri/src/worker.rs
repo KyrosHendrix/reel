@@ -288,9 +288,12 @@ pub fn run_player<T: Transport>(
         let intro_changed = std::mem::take(&mut player.intro_changed);
         if intro_changed || (playing && player.state.path != analyzed_path) {
             analyzed_path = player.state.path.clone();
-            if let Some(media) = &analyzed_path {
-                analyzer.analyze(media.clone());
+            match &analyzed_path {
+                Some(media) => analyzer.analyze(media.clone()),
+                None => analyzer.interrupt(),
             }
+        } else if player.state.path != analyzed_path && analyzed_path.take().is_some() {
+            analyzer.interrupt();
         }
         let since_save = last_save.elapsed();
         let interacting = last_action.is_some_and(|last| last.elapsed() < SAVE_INTERVAL);
@@ -374,7 +377,7 @@ mod tests {
     }
 
     fn run_with<S>(
-        analyzer: mpsc::Sender<String>,
+        analyzer: mpsc::Sender<Option<String>>,
         work: impl FnOnce(&mpsc::SyncSender<Work>) + Send + 'static,
         record: impl Fn(Update) -> S,
     ) -> Vec<S> {
@@ -451,7 +454,7 @@ mod tests {
 
     #[test]
     fn closing_waits_until_the_analysis_stopped() {
-        let (media, stopping) = mpsc::channel::<String>();
+        let (media, stopping) = mpsc::channel::<Option<String>>();
         let (stopped, analysis) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             assert!(stopping.recv().is_err());
@@ -472,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn analysis_waits_until_the_media_plays() {
+    fn analysis_waits_until_the_media_plays_and_stops_when_other_media_opens() {
         let (analyzer, media) = mpsc::channel();
         run_with(
             analyzer,
@@ -484,7 +487,15 @@ mod tests {
                 assert!(media.try_recv().is_err());
                 sender.send(event("playback-restart")).unwrap();
                 let analyzed = media.recv_timeout(Duration::from_secs(5));
-                assert_eq!(analyzed.as_deref(), Ok("a.mkv"));
+                assert_eq!(analyzed, Ok(Some("a.mkv".into())));
+                sender.send(event("start-file")).unwrap();
+                sender.send(changed("path", json!("b.mkv"))).unwrap();
+                assert_eq!(media.recv_timeout(Duration::from_secs(5)), Ok(None));
+                std::thread::sleep(Duration::from_millis(60));
+                assert!(media.try_recv().is_err());
+                sender.send(event("playback-restart")).unwrap();
+                let analyzed = media.recv_timeout(Duration::from_secs(5));
+                assert_eq!(analyzed, Ok(Some("b.mkv".into())));
             },
             |_| (),
         );

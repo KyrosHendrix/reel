@@ -103,6 +103,7 @@ pub struct App {
     appearance: Option<(u64, SubtitleAppearance)>,
     pause: Option<(u64, bool)>,
     playhead: PlayheadLink,
+    missed_revision: Option<u64>,
     intro_start: Option<f64>,
     subscriptions: Vec<bridge::Subscription>,
     _listeners: Vec<EventListener>,
@@ -263,6 +264,15 @@ impl App {
             }
         }
         true
+    }
+
+    fn request_snapshot(ctx: &Context<Self>) {
+        let link = ctx.link().clone();
+        spawn_local(async move {
+            if let Ok(view) = bridge::snapshot().await {
+                link.send_message(Msg::Snapshot(view));
+            }
+        });
     }
 
     fn paused(&self) -> bool {
@@ -680,6 +690,7 @@ impl Component for App {
             appearance: None,
             pause: None,
             playhead: PlayheadLink::default(),
+            missed_revision: None,
             intro_start: None,
             subscriptions: vec![],
             _listeners: listeners,
@@ -740,16 +751,12 @@ impl Component for App {
         }
         match message {
             Msg::Snapshot(view) => {
-                if view.queue_omitted
-                    && self.revision.is_some()
-                    && view.queue_revision != self.view.queue_revision
-                {
-                    let link = ctx.link().clone();
-                    spawn_local(async move {
-                        if let Ok(view) = bridge::snapshot().await {
-                            link.send_message(Msg::Snapshot(view));
-                        }
-                    });
+                if view.queue_omitted && view.queue_revision != self.view.queue_revision {
+                    if self.revision.is_some() {
+                        Self::request_snapshot(ctx);
+                    } else {
+                        self.missed_revision = Some(view.revision);
+                    }
                     return false;
                 }
                 return self.apply(ctx, view);
@@ -757,6 +764,12 @@ impl Component for App {
             Msg::Progress(progress) => return self.progress(progress),
             Msg::Connected(subscriptions, view) => {
                 self.subscriptions = subscriptions;
+                if self
+                    .missed_revision
+                    .is_some_and(|missed| missed > view.revision)
+                {
+                    Self::request_snapshot(ctx);
+                }
                 return self.apply(ctx, view);
             }
             Msg::Notice(message) => {
@@ -1221,6 +1234,27 @@ fn queue_panel(props: &QueueProps) -> Html {
                 }
             }
             scroll.set(queue_scroll(&list));
+        });
+    }
+    {
+        let list = list.clone();
+        let scroll = scroll.clone();
+        use_effect_with(props.show_playlists, move |_| {
+            let watched = list.cast::<Element>().map(|list| {
+                let measured = list.clone();
+                let resized = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+                    scroll.set(queue_scroll(&measured))
+                });
+                let observer =
+                    web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()).unwrap();
+                observer.observe(&list);
+                (observer, resized)
+            });
+            move || {
+                if let Some((observer, _resized)) = watched {
+                    observer.disconnect();
+                }
+            }
         });
     }
     let onscroll = {

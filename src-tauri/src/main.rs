@@ -2,6 +2,7 @@
 
 mod job;
 mod player;
+mod updates;
 mod worker;
 
 use player::{Action, LegacyPreferences, Player, Transport, View};
@@ -340,12 +341,16 @@ fn main() {
     }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(move |app| {
             let window = app
                 .get_webview_window("main")
                 .ok_or("main window missing")?;
             let hwnd = window.hwnd()?.0 as isize;
             app.state::<Engine>().window.send(hwnd)?;
+            if !cfg!(debug_assertions) && !quiet {
+                updates::start(app.handle());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -355,6 +360,7 @@ fn main() {
                 let window = window.clone();
                 thread::spawn(move || {
                     window.state::<Engine>().shutdown();
+                    updates::install(window.app_handle());
                     let _ = window.destroy();
                 });
             }

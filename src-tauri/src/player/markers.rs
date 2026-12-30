@@ -98,17 +98,21 @@ pub fn edit_store(
 }
 
 pub struct Analyzer {
-    media: mpsc::Sender<String>,
+    media: mpsc::Sender<Option<String>>,
     thread: std::thread::JoinHandle<()>,
 }
 
 impl Analyzer {
-    pub fn new(media: mpsc::Sender<String>, thread: std::thread::JoinHandle<()>) -> Self {
+    pub fn new(media: mpsc::Sender<Option<String>>, thread: std::thread::JoinHandle<()>) -> Self {
         Self { media, thread }
     }
 
     pub fn analyze(&self, media: String) {
-        let _ = self.media.send(media);
+        let _ = self.media.send(Some(media));
+    }
+
+    pub fn interrupt(&self) {
+        let _ = self.media.send(None);
     }
 
     pub fn stop(self) {
@@ -122,11 +126,11 @@ pub fn spawn_analyzer(
     store: PathBuf,
     deliver: impl Fn(String, Markers) + Send + 'static,
 ) -> Analyzer {
-    let (sender, receiver) = mpsc::channel::<String>();
+    let (sender, receiver) = mpsc::channel::<Option<String>>();
     let thread = std::thread::spawn(move || {
         let mut prints = Prints::default();
         let mut queued: Option<String> = None;
-        while let Some(media) = queued.take().or_else(|| receiver.recv().ok()) {
+        while let Some(media) = queued.take().or_else(|| receiver.iter().flatten().next()) {
             let newer = RefCell::new(None);
             let mut find = |wanted: &str, found_intro: &dyn Fn(Markers)| {
                 markers_for(&mpv, &store, wanted, &mut prints, found_intro, &|| {
@@ -137,7 +141,11 @@ pub fn spawn_analyzer(
                             Err(mpsc::TryRecvError::Disconnected) => break true,
                         }
                     };
-                    stopped || newer.borrow().as_ref().is_some_and(|next| *next != wanted)
+                    stopped
+                        || newer
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|next: &Option<String>| next.as_deref() != Some(wanted))
                 })
             };
             if let Some(markers) = find(&media, &|markers| deliver(media.clone(), markers)) {
@@ -146,7 +154,7 @@ pub fn spawn_analyzer(
                     find(&next, &|_| {});
                 }
             }
-            queued = newer.into_inner();
+            queued = newer.into_inner().flatten();
         }
     });
     Analyzer::new(sender, thread)
@@ -239,6 +247,7 @@ fn analyze(
     found_intro: &dyn Fn(&Markers),
     cancelled: &dyn Fn() -> bool,
 ) -> Option<(Markers, bool)> {
+    prints.failed.clear();
     let mut markers = Markers::default();
     let mut complete = true;
     let Some(found) = path.file_stem().and_then(|stem| episode(stem.to_str()?)) else {
@@ -326,6 +335,7 @@ struct Print {
 #[derive(Default)]
 struct Prints {
     recent: VecDeque<(Stamp, bool, Rc<Print>)>,
+    failed: Vec<(Stamp, bool)>,
 }
 
 impl Prints {
@@ -360,6 +370,9 @@ impl Prints {
         if let Some(print) = self.recall(&key, tail) {
             return Ok(print);
         }
+        if self.failed.contains(&(key.clone(), tail)) {
+            return Err(format!("Could not decode again {}", media.display()));
+        }
         let print = decode(mpv, media, tail, cancelled)?;
         Ok(self.keep(key, tail, print))
     }
@@ -391,8 +404,11 @@ impl Prints {
                 .collect()
         });
         for ((key, _, tail), print) in missing.into_iter().zip(decoded) {
-            if let Some(print) = print {
-                self.keep(key, tail, print);
+            match print {
+                Some(print) => {
+                    self.keep(key, tail, print);
+                }
+                None => self.failed.push((key, tail)),
             }
         }
     }
@@ -1358,6 +1374,24 @@ mod tests {
         assert_intro(&early.borrow()[0], 25.0);
         assert_intro(&result, 25.0);
         assert!(!shelf.root.join("markers.json").exists());
+    }
+
+    #[test]
+    fn an_episode_that_cannot_be_decoded_is_tried_once_in_each_analysis() {
+        let mut shelf = Shelf::new("failed-decode");
+        let media = shelf.add("Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        shelf.prints.recent.clear();
+        let (mpv, media) = (shelf.root.join("no-mpv.exe"), Path::new(&media));
+        let attempted = |prints: &mut Prints| {
+            let error = prints.get(&mpv, media, false, &|| false).err().unwrap();
+            !error.starts_with("Could not decode again")
+        };
+        assert!(attempted(&mut shelf.prints));
+        shelf.prints.load(&mpv, &[(media, false)], &|| false);
+        assert!(!attempted(&mut shelf.prints));
+        shelf.analyze(media.to_str().unwrap());
+        shelf.prints.failed.clear();
+        assert!(attempted(&mut shelf.prints));
     }
 
     #[test]
