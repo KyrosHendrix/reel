@@ -54,6 +54,7 @@ pub struct Player<T> {
     markers: Option<(String, Markers)>,
     queue: QueueStore,
     early_seeks: Option<EarlySeeks>,
+    paused_by_person: bool,
     migrated: bool,
     pub dirty: bool,
     pub intro_changed: bool,
@@ -106,6 +107,7 @@ impl<T: Transport> Player<T> {
             markers: None,
             queue,
             early_seeks: None,
+            paused_by_person: false,
             migrated,
             dirty: false,
             intro_changed: false,
@@ -300,6 +302,9 @@ impl<T: Transport> Player<T> {
     fn set(&mut self, name: &str, value: Value) -> Result<(), String> {
         self.transport
             .request(json!(["set_property", name, value]))?;
+        if name == "pause" {
+            self.paused_by_person = value == true;
+        }
         self.state.apply(name, value);
         Ok(())
     }
@@ -411,6 +416,14 @@ impl<T: Transport> Player<T> {
         };
         self.transport.request(json!([command]))?;
         Ok(())
+    }
+
+    fn paused_by_the_end(&mut self) -> bool {
+        !self.paused_by_person
+            && self
+                .transport
+                .request(json!(["get_property", "eof-reached"]))
+                .is_ok_and(|ended| ended == true)
     }
 
     fn on_first_queue_entry(&self) -> bool {
@@ -635,6 +648,7 @@ impl<T: Transport> Player<T> {
             }
             Action::Previous if !self.state.idle_active => {
                 self.refresh(&["time-pos", "playlist", "loop-playlist"]);
+                let ended = self.paused_by_the_end();
                 let restart = self.state.time_pos > 3.0
                     || self.state.playlist.len() < 2
                     || (self.on_first_queue_entry() && !repeats(&self.state.loop_playlist));
@@ -646,13 +660,20 @@ impl<T: Transport> Player<T> {
                     self.transport.request(json!(["playlist-prev"]))?;
                     self.queue.observe_change();
                 }
+                if ended {
+                    self.set("pause", json!(false))?;
+                }
             }
             Action::Next if !self.state.idle_active => {
                 self.refresh(&["loop-playlist"]);
                 if repeats(&self.state.loop_playlist) || !self.on_last_queue_entry()? {
                     self.persist_resume_before_switch()?;
+                    let ended = self.paused_by_the_end();
                     self.transport.request(json!(["playlist-next"]))?;
                     self.queue.observe_change();
+                    if ended {
+                        self.set("pause", json!(false))?;
+                    }
                 }
             }
             Action::CycleRepeat => {
@@ -704,6 +725,7 @@ impl<T: Transport> Player<T> {
             )?,
             Action::SelectQueue { id } => {
                 if let Some((index, is_current)) = self.queue_entry(id)? {
+                    let ended = !is_current && self.paused_by_the_end();
                     if !is_current {
                         self.persist_resume_before_switch()?;
                     }
@@ -712,6 +734,9 @@ impl<T: Transport> Player<T> {
                             .request(json!(["playlist-play-index", index]))?;
                     }
                     self.queue.observe_change();
+                    if ended {
+                        self.set("pause", json!(false))?;
+                    }
                 }
             }
             Action::RemoveQueue { id } => {
@@ -737,6 +762,7 @@ impl<T: Transport> Player<T> {
                 } else {
                     "frame-step"
                 }]))?;
+                self.paused_by_person = true;
             }
             Action::ShiftSubtitles { delta } => {
                 let delay = self.adjust_delay(DelayTrack::Subtitle, Some(delta))?;
