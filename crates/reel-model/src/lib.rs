@@ -134,8 +134,12 @@ pub struct VideoParams {
 }
 
 impl VideoParams {
+    pub fn on_its_side(&self) -> bool {
+        self.rotate.rem_euclid(180) == 90
+    }
+
     pub fn aspect(&self) -> f64 {
-        if self.rotate.rem_euclid(180) == 90 {
+        if self.on_its_side() {
             self.dh / self.dw
         } else {
             self.dw / self.dh

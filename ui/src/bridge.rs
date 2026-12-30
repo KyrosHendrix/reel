@@ -13,6 +13,8 @@ export async function reelListen(name, callback) {
 export async function reelWindow(method, args) {
     const values = JSON.parse(args);
     if (method === "setSize") values[0] = new window.__TAURI__.dpi.LogicalSize(values[0].width, values[0].height);
+    if (method === "setPosition") values[0] = new window.__TAURI__.dpi.PhysicalPosition(values[0].x, values[0].y);
+    if (method === "currentMonitor") return JSON.stringify(await window.__TAURI__.window.currentMonitor());
     const result = await window.__TAURI__.window.getCurrentWindow()[method](...values);
     return JSON.stringify(result ?? null);
 }

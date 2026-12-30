@@ -63,6 +63,37 @@ pub fn file_name(path: &str) -> String {
         .unwrap_or_else(|_| name.into())
 }
 
+const MIN_WINDOW: (f64, f64) = (440.0, 280.0);
+const MIN_FITTED_WIDTH: f64 = 640.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowFit {
+    preferred_width: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl WindowFit {
+    pub fn new(last: Option<Self>, current_width: f64, aspect: f64, max: (f64, f64)) -> Self {
+        let preferred_width = last
+            .filter(|fit| (fit.width - current_width).abs() < 2.0)
+            .map_or(current_width, |fit| fit.preferred_width);
+        let width = preferred_width.max(MIN_FITTED_WIDTH).min(max.0);
+        let height = (width / aspect).min(max.1);
+        Self {
+            preferred_width,
+            width: (height * aspect).max(MIN_WINDOW.0).round(),
+            height: height.max(MIN_WINDOW.1).round(),
+        }
+    }
+}
+
+pub fn keep_inside(position: f64, length: f64, area_start: f64, area_length: f64) -> f64 {
+    position
+        .min(area_start + area_length - length)
+        .max(area_start)
+}
+
 pub fn pasted_paths(text: &str) -> Vec<String> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
@@ -310,6 +341,33 @@ mod tests {
         assert_eq!(file_name(r"C:\Films\A%20B.mkv"), "A B.mkv");
         assert_eq!(file_name("https://host/a%FF.mkv"), "a%FF.mkv");
         assert_eq!(repeat_label(&json!("no"), &json!("inf")), "Repeat all");
+    }
+
+    #[test]
+    fn a_window_returns_to_its_width_after_an_upright_video() {
+        let max = (1766.4, 956.8);
+        let size = |fit: WindowFit| (fit.width, fit.height);
+        let wide = WindowFit::new(None, 1120.0, 16.0 / 9.0, max);
+        assert_eq!(size(wide), (1120.0, 630.0));
+        let upright = WindowFit::new(Some(wide), 1120.0, 9.0 / 16.0, max);
+        assert_eq!(size(upright), (538.0, 957.0));
+        let next = WindowFit::new(Some(upright), 538.0, 16.0 / 9.0, max);
+        assert_eq!(size(next), (1120.0, 630.0));
+        let resized = WindowFit::new(Some(upright), 800.0, 16.0 / 9.0, max);
+        assert_eq!(size(resized), (800.0, 450.0));
+        let narrow = WindowFit::new(None, 1120.0, 9.0 / 16.0, (1177.6, 607.2));
+        assert_eq!(size(narrow), (440.0, 607.0));
+        let restored = WindowFit::new(Some(narrow), 440.0, 16.0 / 9.0, (1177.6, 607.2));
+        assert_eq!(restored.height, 607.0);
+    }
+
+    #[test]
+    fn a_fitted_window_stays_on_its_screen() {
+        assert_eq!(keep_inside(210.0, 957.0, 0.0, 1040.0), 83.0);
+        assert_eq!(keep_inside(50.0, 630.0, 0.0, 1040.0), 50.0);
+        assert_eq!(keep_inside(-30.0, 630.0, 0.0, 1040.0), 0.0);
+        assert_eq!(keep_inside(2500.0, 1120.0, 1920.0, 1280.0), 2080.0);
+        assert_eq!(keep_inside(300.0, 1200.0, 0.0, 1040.0), 0.0);
     }
 
     #[test]

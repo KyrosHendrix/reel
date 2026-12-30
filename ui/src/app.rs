@@ -14,9 +14,9 @@ use reel_model::{
 };
 use reel_ui::{
     accept_revision, active_skip_with_markers, browser_command, clock, display_title, file_name,
-    intro_from_current_chapter, no_intro_note, pasted_paths, record_progress, repeat_label,
-    repeats_while_held, replaces_preview, shortcut, Markers, PointerWake, Shortcut, SkipTarget,
-    WheelVolume,
+    intro_from_current_chapter, keep_inside, no_intro_note, pasted_paths, record_progress,
+    repeat_label, repeats_while_held, replaces_preview, shortcut, Markers, PointerWake, Shortcut,
+    SkipTarget, WheelVolume, WindowFit,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -81,7 +81,7 @@ pub enum Msg {
     Pin,
     Window(&'static str),
     WindowState(bool, bool),
-    Fit(String),
+    Fit(String, Option<WindowFit>),
     Scrub(f64, bool),
     SurfaceDown(PointerEvent),
     SurfaceMove(PointerEvent),
@@ -121,7 +121,8 @@ pub struct App {
     press: Option<(i32, i32)>,
     scrub: Option<f64>,
     scrub_request: Option<u64>,
-    fitted: Option<String>,
+    fitted: Option<(String, bool)>,
+    window_fit: Option<WindowFit>,
     margin: f64,
     controls_margin: Option<f64>,
     resize_observer: web_sys::ResizeObserver,
@@ -141,6 +142,68 @@ fn within(element: Option<&Element>, selector: &str) -> bool {
 }
 fn now() -> f64 {
     js_sys::Date::now()
+}
+
+#[derive(Deserialize)]
+struct Size {
+    width: f64,
+    height: f64,
+}
+
+#[derive(Deserialize)]
+struct Area {
+    position: Position,
+    size: Size,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Monitor {
+    work_area: Area,
+}
+
+async fn fit_window(last: Option<WindowFit>, aspect: f64) -> Result<Option<WindowFit>, String> {
+    if bridge::window::<bool>("isMaximized", json!([])).await? {
+        return Ok(None);
+    }
+    let screen = window()
+        .screen()
+        .map_err(|_| "Could not read monitor size".to_string())?;
+    let max = (
+        f64::from(screen.avail_width().unwrap_or(1920)) * 0.92,
+        f64::from(screen.avail_height().unwrap_or(1080)) * 0.92,
+    );
+    let current_width = window()
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1120.0);
+    let fit = WindowFit::new(last, current_width, aspect, max);
+    bridge::window::<()>(
+        "setSize",
+        json!([{ "width": fit.width, "height": fit.height }]),
+    )
+    .await?;
+    keep_on_screen().await?;
+    Ok(Some(fit))
+}
+
+async fn keep_on_screen() -> Result<(), String> {
+    let Some(Monitor { work_area }) = bridge::window("currentMonitor", json!([])).await? else {
+        return Ok(());
+    };
+    let position: Position = bridge::window("outerPosition", json!([])).await?;
+    let size: Size = bridge::window("outerSize", json!([])).await?;
+    let Area {
+        position: start,
+        size: area,
+    } = work_area;
+    let x = keep_inside(position.x, size.width, start.x, area.width);
+    let y = keep_inside(position.y, size.height, start.y, area.height);
+    if (x, y) != (position.x, position.y) {
+        bridge::window::<()>("setPosition", json!([{ "x": x, "y": y }])).await?;
+    }
+    Ok(())
 }
 
 impl App {
@@ -203,47 +266,21 @@ impl App {
             if let (Some(path), Some(params)) =
                 (&self.view.state.path, &self.view.state.video_params)
             {
-                if self.fitted.as_ref() != Some(path) {
-                    self.fitted = Some(path.clone());
+                let shown = (path.clone(), params.on_its_side());
+                if self.fitted.as_ref() != Some(&shown) {
+                    self.fitted = Some(shown);
                     let path = path.clone();
                     let aspect = params.aspect();
+                    let last = self.window_fit;
                     let link = ctx.link().clone();
                     spawn_local(async move {
-                        let result = async {
-                            if bridge::window::<bool>("isMaximized", json!([])).await? {
-                                return Ok(());
-                            }
-                            let screen = window()
-                                .screen()
-                                .map_err(|_| "Could not read monitor size".to_string())?;
-                            let max_width = f64::from(screen.avail_width().unwrap_or(1920)) * 0.92;
-                            let max_height =
-                                f64::from(screen.avail_height().unwrap_or(1080)) * 0.92;
-                            let mut width = window()
-                                .inner_width()
-                                .ok()
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(1120.0)
-                                .max(640.0)
-                                .min(max_width);
-                            let mut height = width / aspect;
-                            if height > max_height {
-                                height = max_height;
-                                width = height * aspect;
-                            }
-                            bridge::window::<()>(
-                                "setSize",
-                                json!([{ "width": width.round(), "height": height.round() }]),
-                            )
-                            .await
-                        }
-                        .await;
-                        if let Err(error) = result {
+                        let fit = fit_window(last, aspect).await.unwrap_or_else(|error| {
                             link.send_message(Msg::Notice(format!(
                                 "Could not fit the window: {error}"
                             )));
-                        }
-                        link.send_message(Msg::Fit(path));
+                            None
+                        });
+                        link.send_message(Msg::Fit(path, fit));
                     });
                 }
             }
@@ -632,6 +669,7 @@ impl Component for App {
             scrub: None,
             scrub_request: None,
             fitted: None,
+            window_fit: None,
             margin: -1.0,
             controls_margin: None,
             resize_observer: {
@@ -659,7 +697,7 @@ impl Component for App {
                     | Msg::Resize
                     | Msg::Wake
                     | Msg::WindowState(_, _)
-                    | Msg::Fit(_)
+                    | Msg::Fit(..)
                     | Msg::Key(_)
                     | Msg::Cinema
             )
@@ -853,7 +891,8 @@ impl Component for App {
                 }
                 self.wake();
             }
-            Msg::Fit(path) => {
+            Msg::Fit(path, fit) => {
+                self.window_fit = fit.or(self.window_fit);
                 if self.view.state.path.as_ref() != Some(&path) {
                     self.fitted = None;
                 }
