@@ -88,10 +88,14 @@ impl WindowFit {
     }
 }
 
-pub fn keep_inside(position: f64, length: f64, area_start: f64, area_length: f64) -> f64 {
-    position
-        .min(area_start + area_length - length)
-        .max(area_start)
+pub fn shift_after_growth(position: f64, lengths: (f64, f64), area: (f64, f64)) -> f64 {
+    let (before, after) = lengths;
+    let (start, end) = (area.0, area.0 + area.1);
+    if after <= before || position + after <= end {
+        return 0.0;
+    }
+    let target = (end.max(position + before) - after).max(start);
+    (target - position).min(0.0)
 }
 
 pub fn pasted_paths(text: &str) -> Vec<String> {
@@ -363,11 +367,24 @@ mod tests {
 
     #[test]
     fn a_fitted_window_stays_on_its_screen() {
-        assert_eq!(keep_inside(210.0, 957.0, 0.0, 1040.0), 83.0);
-        assert_eq!(keep_inside(50.0, 630.0, 0.0, 1040.0), 50.0);
-        assert_eq!(keep_inside(-30.0, 630.0, 0.0, 1040.0), 0.0);
-        assert_eq!(keep_inside(2500.0, 1120.0, 1920.0, 1280.0), 2080.0);
-        assert_eq!(keep_inside(300.0, 1200.0, 0.0, 1040.0), 0.0);
+        let screen = (0.0, 1040.0);
+        assert_eq!(shift_after_growth(210.0, (660.0, 957.0), screen), -127.0);
+        assert_eq!(shift_after_growth(50.0, (280.0, 630.0), screen), 0.0);
+        assert_eq!(shift_after_growth(300.0, (660.0, 1200.0), screen), -300.0);
+        assert_eq!(shift_after_growth(-30.0, (660.0, 1200.0), screen), 0.0);
+        assert_eq!(
+            shift_after_growth(2500.0, (440.0, 1120.0), (1920.0, 1280.0)),
+            -420.0
+        );
+    }
+
+    #[test]
+    fn a_window_that_did_not_grow_stays_where_the_person_put_it() {
+        let screen = (0.0, 1920.0);
+        assert_eq!(shift_after_growth(1400.0, (1120.0, 1120.0), screen), 0.0);
+        assert_eq!(shift_after_growth(1400.0, (1120.0, 538.0), screen), 0.0);
+        assert_eq!(shift_after_growth(-300.0, (1120.0, 1120.0), screen), 0.0);
+        assert_eq!(shift_after_growth(1400.0, (1000.0, 1120.0), screen), -120.0);
     }
 
     #[test]

@@ -14,9 +14,9 @@ use reel_model::{
 };
 use reel_ui::{
     accept_revision, active_skip_with_markers, browser_command, clock, display_title, file_name,
-    intro_from_current_chapter, keep_inside, no_intro_note, pasted_paths, record_progress,
-    repeat_label, repeats_while_held, replaces_preview, shortcut, Markers, PointerWake, Shortcut,
-    SkipTarget, WheelVolume, WindowFit,
+    intro_from_current_chapter, no_intro_note, pasted_paths, record_progress, repeat_label,
+    repeats_while_held, replaces_preview, shift_after_growth, shortcut, Markers, PointerWake,
+    Shortcut, SkipTarget, WheelVolume, WindowFit,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -179,29 +179,40 @@ async fn fit_window(last: Option<WindowFit>, aspect: f64) -> Result<Option<Windo
         .and_then(|v| v.as_f64())
         .unwrap_or(1120.0);
     let fit = WindowFit::new(last, current_width, aspect, max);
+    let before: Size = bridge::window("innerSize", json!([])).await?;
     bridge::window::<()>(
         "setSize",
         json!([{ "width": fit.width, "height": fit.height }]),
     )
     .await?;
-    keep_on_screen().await?;
+    keep_on_screen(before).await?;
     Ok(Some(fit))
 }
 
-async fn keep_on_screen() -> Result<(), String> {
+async fn keep_on_screen(before: Size) -> Result<(), String> {
+    let after: Size = bridge::window("innerSize", json!([])).await?;
     let Some(Monitor { work_area }) = bridge::window("currentMonitor", json!([])).await? else {
         return Ok(());
     };
-    let position: Position = bridge::window("outerPosition", json!([])).await?;
-    let size: Size = bridge::window("outerSize", json!([])).await?;
-    let Area {
-        position: start,
-        size: area,
-    } = work_area;
-    let x = keep_inside(position.x, size.width, start.x, area.width);
-    let y = keep_inside(position.y, size.height, start.y, area.height);
-    if (x, y) != (position.x, position.y) {
-        bridge::window::<()>("setPosition", json!([{ "x": x, "y": y }])).await?;
+    let visible: Position = bridge::window("innerPosition", json!([])).await?;
+    let Area { position, size } = work_area;
+    let x = shift_after_growth(
+        visible.x,
+        (before.width, after.width),
+        (position.x, size.width),
+    );
+    let y = shift_after_growth(
+        visible.y,
+        (before.height, after.height),
+        (position.y, size.height),
+    );
+    if (x, y) != (0.0, 0.0) {
+        let outer: Position = bridge::window("outerPosition", json!([])).await?;
+        bridge::window::<()>(
+            "setPosition",
+            json!([{ "x": outer.x + x, "y": outer.y + y }]),
+        )
+        .await?;
     }
     Ok(())
 }
