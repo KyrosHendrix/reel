@@ -133,20 +133,6 @@ pub struct VideoParams {
     pub rotate: i64,
 }
 
-impl VideoParams {
-    pub fn on_its_side(&self) -> bool {
-        self.rotate.rem_euclid(180) == 90
-    }
-
-    pub fn aspect(&self) -> f64 {
-        if self.on_its_side() {
-            self.dh / self.dw
-        } else {
-            self.dw / self.dh
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct PlayerState {
@@ -206,6 +192,16 @@ impl Default for PlayerState {
 }
 
 impl PlayerState {
+    pub fn recorded_aspect(&self) -> Option<f64> {
+        let params = self.video_params.as_ref()?;
+        let recorded = params.rotate - i64::from(self.video_rotate);
+        Some(if recorded.rem_euclid(180) == 90 {
+            params.dh / params.dw
+        } else {
+            params.dw / params.dh
+        })
+    }
+
     pub fn apply(&mut self, name: &str, value: Value) -> bool {
         let defaults = Self::default();
         macro_rules! replace {

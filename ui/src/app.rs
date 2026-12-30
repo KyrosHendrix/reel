@@ -121,7 +121,7 @@ pub struct App {
     press: Option<(i32, i32)>,
     scrub: Option<f64>,
     scrub_request: Option<u64>,
-    fitted: Option<(String, bool)>,
+    fitted: Option<String>,
     window_fit: Option<WindowFit>,
     margin: f64,
     controls_margin: Option<f64>,
@@ -263,14 +263,12 @@ impl App {
             Self::window_request(ctx, "setTitle", json!([title]));
         }
         if !self.fullscreen {
-            if let (Some(path), Some(params)) =
-                (&self.view.state.path, &self.view.state.video_params)
+            if let (Some(path), Some(aspect)) =
+                (&self.view.state.path, self.view.state.recorded_aspect())
             {
-                let shown = (path.clone(), params.on_its_side());
-                if self.fitted.as_ref() != Some(&shown) {
-                    self.fitted = Some(shown);
+                if self.fitted.as_ref() != Some(path) {
+                    self.fitted = Some(path.clone());
                     let path = path.clone();
-                    let aspect = params.aspect();
                     let last = self.window_fit;
                     let link = ctx.link().clone();
                     spawn_local(async move {

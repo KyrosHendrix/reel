@@ -594,15 +594,26 @@ fn malformed_mpv_properties_are_normalized_at_the_boundary() {
 #[test]
 fn a_video_recorded_on_its_side_has_an_upright_aspect() {
     let mut state = PlayerState::default();
-    for (rotate, aspect) in [(0, 2.0), (90, 0.5), (180, 2.0), (270, 0.5)] {
+    assert_eq!(state.recorded_aspect(), None);
+    for (rotate, chosen, aspect) in [
+        (0, 0, 2.0),
+        (90, 0, 0.5),
+        (180, 0, 2.0),
+        (270, 0, 0.5),
+        (90, 90, 2.0),
+        (0, 90, 0.5),
+        (0, 270, 0.5),
+    ] {
+        state.apply("video-rotate", json!(chosen));
         state.apply(
             "video-params",
             json!({"dw": 320, "dh": 160, "rotate": rotate}),
         );
-        assert_eq!(state.video_params.as_ref().unwrap().aspect(), aspect);
+        assert_eq!(state.recorded_aspect(), Some(aspect), "{rotate} {chosen}");
     }
+    state.apply("video-rotate", json!(0));
     state.apply("video-params", json!({"dw": 320, "dh": 160}));
-    assert_eq!(state.video_params.unwrap().aspect(), 2.0);
+    assert_eq!(state.recorded_aspect(), Some(2.0));
 }
 
 #[test]
