@@ -174,6 +174,7 @@ async fn fit_window(last: Option<WindowFit>, aspect: f64) -> Result<Option<Windo
         f64::from(screen.avail_width().unwrap_or(1920)) * 0.92,
         f64::from(screen.avail_height().unwrap_or(1080)) * 0.92,
     );
+    let monitor: Option<Monitor> = bridge::window("currentMonitor", json!([])).await?;
     let before: Size = bridge::window("innerSize", json!([])).await?;
     let current_width = before.width / window().device_pixel_ratio();
     let fit = WindowFit::new(last, current_width, aspect, max);
@@ -182,15 +183,14 @@ async fn fit_window(last: Option<WindowFit>, aspect: f64) -> Result<Option<Windo
         json!([{ "width": fit.width, "height": fit.height }]),
     )
     .await?;
-    keep_on_screen(before).await?;
+    if let Some(Monitor { work_area }) = monitor {
+        keep_on_screen(work_area, before).await?;
+    }
     Ok(Some(fit))
 }
 
-async fn keep_on_screen(before: Size) -> Result<(), String> {
+async fn keep_on_screen(work_area: Area, before: Size) -> Result<(), String> {
     let after: Size = bridge::window("innerSize", json!([])).await?;
-    let Some(Monitor { work_area }) = bridge::window("currentMonitor", json!([])).await? else {
-        return Ok(());
-    };
     let visible: Position = bridge::window("innerPosition", json!([])).await?;
     let Area { position, size } = work_area;
     let x = shift_after_growth(
