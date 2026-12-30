@@ -3,7 +3,10 @@ use crate::{
     widgets::{Icon, IconButton, Slider},
 };
 use futures_channel::mpsc::{unbounded, UnboundedSender};
-use futures_util::StreamExt;
+use futures_util::{
+    future::{try_join_all, LocalBoxFuture},
+    FutureExt, StreamExt,
+};
 use gloo::{
     events::{EventListener, EventListenerOptions},
     timers::callback::{Interval, Timeout},
@@ -16,7 +19,7 @@ use reel_ui::{
     accept_revision, active_skip_with_markers, browser_command, clock, display_title, file_name,
     intro_from_current_chapter, no_intro_note, pasted_paths, queue_tooltip, record_progress,
     repeat_label, repeats_while_held, replaces_preview, shift_after_growth, shortcut, Markers,
-    PointerWake, Shortcut, SkipTarget, WheelVolume, WindowFit,
+    PointerWake, QueueScroll, Shortcut, SkipPrompt, SkipTarget, WheelVolume, WindowFit,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -98,6 +101,9 @@ pub struct App {
     queue_playlists_action: Callback<bool>,
     sequence: u64,
     appearance: Option<(u64, SubtitleAppearance)>,
+    pause: Option<(u64, bool)>,
+    playhead: PlayheadLink,
+    missed_revision: Option<u64>,
     intro_start: Option<f64>,
     subscriptions: Vec<bridge::Subscription>,
     _listeners: Vec<EventListener>,
@@ -137,6 +143,12 @@ fn window() -> web_sys::Window {
 }
 fn target_element(event: &web_sys::Event) -> Option<Element> {
     event.target().and_then(|t| t.dyn_into().ok())
+}
+fn controls_margin() -> Option<f64> {
+    let controls = document().get_element_by_id("controls")?;
+    let height = controls.dyn_into::<HtmlElement>().ok()?.offset_height();
+    let viewport = window().inner_height().ok()?.as_f64()?.max(1.0);
+    Some(((f64::from(height) + 40.0) / viewport * 720.0).round())
 }
 fn within(element: Option<&Element>, selector: &str) -> bool {
     element.is_some_and(|e| e.closest(selector).ok().flatten().is_some())
@@ -220,6 +232,9 @@ impl App {
         if let Action::SetSubtitleAppearance { value } = &action {
             self.appearance = Some((self.sequence, value.clone()));
         }
+        if matches!(action, Action::TogglePause) && !self.view.state.idle_active {
+            self.pause = Some((self.sequence, !self.paused()));
+        }
         if self
             .actions
             .unbounded_send((self.sequence, action))
@@ -232,7 +247,7 @@ impl App {
     }
 
     fn apply(&mut self, ctx: &Context<Self>, mut view: View) -> bool {
-        if !accept_revision(self.revision, view.revision) {
+        if !accept_revision(self.revision, view.revision) || !view.restore_queue(&self.view) {
             return false;
         }
         if let Some(progress) = self.progress {
@@ -272,6 +287,78 @@ impl App {
         }
         self.fit(ctx);
         true
+    }
+
+    fn request_snapshot(ctx: &Context<Self>) {
+        let link = ctx.link().clone();
+        spawn_local(async move {
+            if let Ok(view) = bridge::snapshot().await {
+                link.send_message(Msg::Snapshot(view));
+            }
+        });
+    }
+
+    fn paused(&self) -> bool {
+        self.pause
+            .map_or(self.view.state.pause, |(_, expected)| expected)
+    }
+
+    fn progress(&mut self, progress: PlaybackProgress) -> bool {
+        let prompt = self.skip_prompt();
+        let known = self.revision.is_some().then_some(&mut self.view);
+        if !record_progress(&mut self.progress, known, progress) {
+            return false;
+        }
+        if self.cinema || self.panel == Some(Panel::Intro) || prompt != self.skip_prompt() {
+            return true;
+        }
+        if let Some(playhead) = self
+            .playhead
+            .borrow()
+            .as_ref()
+            .filter(|_| self.chrome.is_visible())
+        {
+            playhead.emit(self.shown_playhead());
+        }
+        false
+    }
+
+    fn shown_playhead(&self) -> Playhead {
+        Playhead {
+            time: self.scrub.unwrap_or(self.view.state.time_pos),
+            buffered: self.view.state.demuxer_cache_time,
+        }
+    }
+
+    fn has_video(&self) -> bool {
+        self.view
+            .state
+            .track_list
+            .iter()
+            .any(|track| track.track_type == TrackType::Video)
+    }
+
+    fn skip_prompt(&self) -> Option<SkipPrompt> {
+        let state = &self.view.state;
+        (self.has_video()
+            && !state.idle_active
+            && !self.cinema
+            && !self.queue
+            && self.panel.is_none()
+            && !self.help
+            && self.scrub.is_none())
+        .then(|| {
+            active_skip_with_markers(
+                state,
+                state.time_pos,
+                Markers {
+                    saved_intro: self.view.intro_range,
+                    detected_intro: self.view.detected_intro,
+                    credits_start: self.view.credits_start,
+                },
+            )
+        })
+        .flatten()
     }
 
     fn fit(&mut self, ctx: &Context<Self>) {
@@ -560,37 +647,30 @@ impl Component for App {
         let link = ctx.link().clone();
         spawn_local(async move {
             let result = async {
-                let mut subscriptions = vec![];
-                subscriptions
-                    .push(bridge::subscribe("player-state", link.callback(Msg::Snapshot)).await?);
-                subscriptions.push(
-                    bridge::subscribe("player-progress", link.callback(Msg::Progress)).await?,
-                );
-                subscriptions
-                    .push(bridge::subscribe("player-notice", link.callback(Msg::Notice)).await?);
-                subscriptions.push(
+                let connecting: Vec<LocalBoxFuture<_>> = vec![
+                    bridge::subscribe("player-state", link.callback(Msg::Snapshot)).boxed_local(),
+                    bridge::subscribe("player-progress", link.callback(Msg::Progress))
+                        .boxed_local(),
+                    bridge::subscribe("player-notice", link.callback(Msg::Notice)).boxed_local(),
                     bridge::subscribe::<Value>(
                         "tauri://drag-enter",
                         link.callback(|_| Msg::Drop(true)),
                     )
-                    .await?,
-                );
-                subscriptions.push(
+                    .boxed_local(),
                     bridge::subscribe::<Value>(
                         "tauri://drag-leave",
                         link.callback(|_| Msg::Drop(false)),
                     )
-                    .await?,
-                );
-                subscriptions.push(
+                    .boxed_local(),
                     bridge::subscribe::<DropPayload>(
                         "tauri://drag-drop",
                         link.callback(|p: DropPayload| {
                             Msg::Files(p.paths, p.position.x, p.position.y)
                         }),
                     )
-                    .await?,
-                );
+                    .boxed_local(),
+                ];
+                let subscriptions = try_join_all(connecting).await?;
                 let view = bridge::snapshot().await?;
                 Ok::<_, String>((subscriptions, view))
             }
@@ -652,6 +732,9 @@ impl Component for App {
             queue_playlists_action: ctx.link().callback(Msg::QueuePlaylists),
             sequence: 0,
             appearance: None,
+            pause: None,
+            playhead: PlayheadLink::default(),
+            missed_revision: None,
             intro_start: None,
             subscriptions: vec![],
             _listeners: listeners,
@@ -713,16 +796,26 @@ impl Component for App {
             return false;
         }
         match message {
-            Msg::Snapshot(view) => return self.apply(ctx, view),
-            Msg::Progress(progress) => {
-                return record_progress(
-                    &mut self.progress,
-                    self.revision.is_some().then_some(&mut self.view),
-                    progress,
-                );
+            Msg::Snapshot(view) => {
+                if view.queue_omitted && view.queue_revision != self.view.queue_revision {
+                    if self.revision.is_some() {
+                        Self::request_snapshot(ctx);
+                    } else {
+                        self.missed_revision = Some(view.revision);
+                    }
+                    return false;
+                }
+                return self.apply(ctx, view);
             }
+            Msg::Progress(progress) => return self.progress(progress),
             Msg::Connected(subscriptions, view) => {
                 self.subscriptions = subscriptions;
+                if self
+                    .missed_revision
+                    .is_some_and(|missed| missed > view.revision)
+                {
+                    Self::request_snapshot(ctx);
+                }
                 return self.apply(ctx, view);
             }
             Msg::Notice(message) => {
@@ -744,6 +837,10 @@ impl Component for App {
                         false
                     }
                 };
+                if self.pause.is_some_and(|(pressed, _)| pressed == id) {
+                    self.pause = None;
+                    render = true;
+                }
                 if self
                     .appearance
                     .as_ref()
@@ -805,7 +902,7 @@ impl Component for App {
                     "[data-player-chrome]:hover, [data-player-chrome]:not(#center-play):focus-within, #center-play :focus-visible"
                 };
                 if self.chrome.is_visible()
-                    && !self.view.state.pause
+                    && !self.paused()
                     && !self.view.state.idle_active
                     && !self.help
                     && self.panel.is_none()
@@ -819,7 +916,12 @@ impl Component for App {
                 }
             }
             Msg::Drop(value) => self.dropping = value,
-            Msg::Resize => self.controls_margin = None,
+            Msg::Resize => {
+                let margin = controls_margin();
+                let changed = self.controls_margin != margin;
+                self.controls_margin = margin;
+                return changed;
+            }
             Msg::Files(paths, x, y) => {
                 self.dropping = false;
                 let append = self.queue
@@ -937,7 +1039,7 @@ impl Component for App {
                 return false;
             }
             Msg::SurfaceClick => {
-                if self.press.take().is_some() && self.view.state.pause {
+                if self.press.take().is_some() && self.paused() {
                     self.send(ctx, Action::TogglePause);
                 }
             }
@@ -981,20 +1083,10 @@ impl Component for App {
             .iter()
             .any(|t| t.track_type == TrackType::Sub && t.selected == Some(true));
         let margin = if self.chrome.is_visible() && !self.cinema && subtitles {
-            *self.controls_margin.get_or_insert_with(|| {
-                let height = document()
-                    .get_element_by_id("controls")
-                    .and_then(|e| e.dyn_into::<HtmlElement>().ok())
-                    .map(|e| e.offset_height())
-                    .unwrap_or(100);
-                let viewport = window()
-                    .inner_height()
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(660.0)
-                    .max(1.0);
-                ((f64::from(height) + 40.0) / viewport * 720.0).round()
-            })
+            let Some(margin) = self.controls_margin else {
+                return;
+            };
+            margin
         } else {
             36.0
         };
@@ -1006,10 +1098,8 @@ impl Component for App {
 
     fn view(&self, ctx: &Context<Self>) -> Html {
         let state = &self.view.state;
-        let has_video = state
-            .track_list
-            .iter()
-            .any(|t| t.track_type == TrackType::Video);
+        let paused = self.paused();
+        let has_video = self.has_video();
         let clean_title = display_title(&state.media_title);
         let playback_title = (has_video && !state.idle_active && !clean_title.is_empty())
             .then_some(clean_title.as_str());
@@ -1031,25 +1121,7 @@ impl Component for App {
             }
             Msg::Action(Action::TogglePause)
         });
-        let skip_prompt = (has_video
-            && !state.idle_active
-            && !self.cinema
-            && !self.queue
-            && self.panel.is_none()
-            && !self.help
-            && self.scrub.is_none())
-        .then(|| {
-            active_skip_with_markers(
-                state,
-                state.time_pos,
-                Markers {
-                    saved_intro: self.view.intro_range,
-                    detected_intro: self.view.detected_intro,
-                    credits_start: self.view.credits_start,
-                },
-            )
-        })
-        .flatten();
+        let skip_prompt = self.skip_prompt();
         let skip_action = skip_prompt.map(|prompt| {
             let duration = state.duration;
             ctx.link().callback(move |event: MouseEvent| {
@@ -1088,18 +1160,20 @@ impl Component for App {
                     </section>
                 } else if !has_video {
                     <section id="audio"><Icon name="music"/><p>{&clean_title}</p></section>
+                } else if !state.vo_configured {
+                    <div id="video-pending"/>
                 }
                 if !self.cinema {
                     <div id="playback-scrim" data-player-chrome=""/>
                 }
-                if (has_video || state.pause)
+                if (has_video || paused)
                     && !state.idle_active
                     && !self.cinema
                     && !state.seeking
                     && !state.paused_for_cache
                 {
                     <div id="center-play" data-player-chrome="">
-                        <IconButton class="play" label={if state.pause { "Play" } else { "Pause" }} icon={if state.pause { "play" } else { "pause" }} onclick={toggle_center}/>
+                        <IconButton class="play" label={if paused { "Play" } else { "Pause" }} icon={if paused { "play" } else { "pause" }} onclick={toggle_center}/>
                     </div>
                 }
                 if state.seeking || state.paused_for_cache { <div id="spinner" role="status" aria-label="Buffering"><span/></div> }
@@ -1187,18 +1261,68 @@ fn queue_panel(props: &QueueProps) -> Html {
             },
         );
     }
-    use_effect_with(props.show_playlists, |show_playlists| {
-        if !show_playlists {
-            if let Some(row) = document()
-                .query_selector("#queue li[aria-current=true]")
-                .ok()
-                .flatten()
-            {
-                let options = web_sys::ScrollIntoViewOptions::new();
-                options.set_block(web_sys::ScrollLogicalPosition::Nearest);
-                row.scroll_into_view_with_scroll_into_view_options(&options);
+    let current = props
+        .entries
+        .iter()
+        .position(|entry| entry.current == Some(true));
+    let list = use_node_ref();
+    let scroll = use_state_eq(|| QueueScroll::at(current.unwrap_or_default(), 0));
+    {
+        let list = list.clone();
+        let scroll = scroll.clone();
+        use_effect_with(props.show_playlists, move |show_playlists| {
+            let list = list.cast::<Element>().filter(|_| !show_playlists);
+            let Some(list) = list else {
+                return;
+            };
+            if let Some(current) = current {
+                let hidden =
+                    (current + 1) as f64 * row_height(&list) - f64::from(list.client_height());
+                if hidden > 0.0 {
+                    list.set_scroll_top(hidden.ceil() as i32);
+                }
             }
-        }
+            show_rows(&list, &scroll);
+        });
+    }
+    {
+        let list = list.clone();
+        let scroll = scroll.clone();
+        use_effect_with(props.show_playlists, move |_| {
+            let watched = list.cast::<Element>().map(|list| {
+                let measured = list.clone();
+                let resized = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+                    show_rows(&measured, &scroll)
+                });
+                let observer =
+                    web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()).unwrap();
+                observer.observe(&list);
+                (observer, resized)
+            });
+            move || {
+                if let Some((observer, _resized)) = watched {
+                    observer.disconnect();
+                }
+            }
+        });
+    }
+    let onscroll = {
+        let list = list.clone();
+        let scroll = scroll.clone();
+        Callback::from(move |_: Event| {
+            if let Some(list) = list.cast::<Element>() {
+                show_rows(&list, &scroll);
+            }
+        })
+    };
+    let total = props.entries.len();
+    let rows = scroll.rendered(total);
+    let spacing = (rows.len() < total).then(|| {
+        format!(
+            "padding-top:calc({} * var(--queue-row));padding-bottom:calc({} * var(--queue-row))",
+            rows.start,
+            total - rows.end
+        )
     });
     let show_playlists = props.show_playlists;
     let toggle = props.on_show_playlists.reform(move |_| !show_playlists);
@@ -1252,9 +1376,10 @@ fn queue_panel(props: &QueueProps) -> Html {
                 <button class="secondary" onclick={props.on_action.reform(|_| Action::CycleRepeat)}>{props.repeat}</button>
                 <button class="secondary" onclick={props.on_action.reform(|_| Action::OpenFiles { append: true, subtitles: false })}>{"Add"}</button>
             </header>
-            <div key="queue" class="queue-scroll"><ol>{for props.entries.iter().enumerate().map(|(index, entry)| {
+            <div key="queue" class="queue-scroll" tabindex="-1" ref={list} {onscroll}><ol style={spacing}>{for rows.map(|index| {
+                let entry = &props.entries[index];
                 html! {
-                    <QueueRow key={entry.id} entry={entry.clone()} {index} last={index + 1 == props.entries.len()}
+                    <QueueRow key={entry.id} entry={entry.clone()} {index} {total}
                         previous={index.checked_sub(1).map(|index| props.entries[index].id)}
                         after_next={props.entries.get(index + 2).map(|entry| entry.id)}
                         move_focus={move_focus.clone()} on_action={props.on_action.clone()}/>
@@ -1267,11 +1392,45 @@ fn queue_panel(props: &QueueProps) -> Html {
     }
 }
 
+fn row_height(list: &Element) -> f64 {
+    list.query_selector("li")
+        .ok()
+        .flatten()
+        .map(|row| row.get_bounding_client_rect().height())
+        .filter(|height| *height > 0.0)
+        .unwrap_or(32.0)
+}
+
+fn show_rows(list: &Element, scroll: &UseStateHandle<QueueScroll>) {
+    let next = queue_scroll(list);
+    if focused_row(list).is_some_and(|(index, total)| !next.rendered(total).contains(&index)) {
+        if let Some(list) = list.dyn_ref::<HtmlElement>() {
+            let _ = list.focus();
+        }
+    }
+    scroll.set(next);
+}
+
+fn focused_row(list: &Element) -> Option<(usize, usize)> {
+    let row = document().active_element()?.closest("li").ok()??;
+    let number = |name| row.get_attribute(name)?.parse::<usize>().ok();
+    let position = number("aria-posinset").filter(|_| list.contains(Some(&row)))?;
+    Some((position.checked_sub(1)?, number("aria-setsize")?))
+}
+
+fn queue_scroll(list: &Element) -> QueueScroll {
+    let height = row_height(list);
+    QueueScroll::at(
+        (f64::from(list.scroll_top()) / height) as usize,
+        (f64::from(list.client_height()) / height).ceil() as usize,
+    )
+}
+
 #[derive(Properties, PartialEq)]
 struct QueueRowProps {
     entry: QueueEntry,
     index: usize,
-    last: bool,
+    total: usize,
     previous: Option<i64>,
     after_next: Option<i64>,
     move_focus: Rc<RefCell<Option<(i64, usize)>>>,
@@ -1283,6 +1442,7 @@ fn queue_row(props: &QueueRowProps) -> Html {
     let QueueRowProps {
         entry,
         index,
+        total,
         on_action,
         ..
     } = props;
@@ -1303,12 +1463,86 @@ fn queue_row(props: &QueueRowProps) -> Html {
         })
     };
     html! {
-        <li data-queue-id={id.to_string()} aria-current={entry.current.filter(|v| *v).map(|_| "true")}>
+        <li data-queue-id={id.to_string()} aria-posinset={(index + 1).to_string()} aria-setsize={total.to_string()} aria-current={entry.current.filter(|v| *v).map(|_| "true")}>
             <button class="queue-title" title={queue_tooltip(&title, &entry.filename)} onclick={on_action.reform(move |_| Action::SelectQueue { id })}>{&title}</button>
             <IconButton label={format!("Move {title} up")} icon="up" disabled={index == 0} onclick={move_entry(props.previous)}/>
-            <IconButton label={format!("Move {title} down")} icon="down" disabled={props.last} onclick={move_entry(props.after_next)}/>
+            <IconButton label={format!("Move {title} down")} icon="down" disabled={index + 1 == *total} onclick={move_entry(props.after_next)}/>
             <IconButton label={format!("Remove {title} from queue")} icon="x" onclick={on_action.reform(move |_| Action::RemoveQueue { id })}/>
         </li>
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Playhead {
+    time: f64,
+    buffered: f64,
+}
+
+type PlayheadLink = Rc<RefCell<Option<Callback<Playhead>>>>;
+
+#[derive(Properties, PartialEq)]
+struct SeekRowProps {
+    playhead: Playhead,
+    link: PlayheadLink,
+    duration: f64,
+    chapters: Vec<Chapter>,
+    remaining: bool,
+    cinema: bool,
+    oninput: Callback<f64>,
+    oncommit: Callback<f64>,
+    onremaining: Callback<MouseEvent>,
+}
+
+struct SeekRow {
+    playhead: Playhead,
+}
+
+impl Component for SeekRow {
+    type Message = Playhead;
+    type Properties = SeekRowProps;
+
+    fn create(ctx: &Context<Self>) -> Self {
+        let props = ctx.props();
+        *props.link.borrow_mut() = Some(ctx.link().callback(|playhead| playhead));
+        Self {
+            playhead: props.playhead,
+        }
+    }
+
+    fn update(&mut self, _: &Context<Self>, playhead: Playhead) -> bool {
+        let moved = self.playhead != playhead;
+        self.playhead = playhead;
+        moved
+    }
+
+    fn changed(&mut self, ctx: &Context<Self>, _: &SeekRowProps) -> bool {
+        self.playhead = ctx.props().playhead;
+        true
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Html {
+        let SeekRowProps {
+            duration,
+            chapters,
+            remaining,
+            cinema,
+            oninput,
+            oncommit,
+            onremaining,
+            ..
+        } = ctx.props();
+        let Playhead { time, buffered } = self.playhead;
+        html! {
+            <>
+                if !cinema {
+                    <SeekTimeline {time} duration={*duration} {buffered} chapters={chapters.clone()} oninput={oninput.clone()} oncommit={oncommit.clone()}/>
+                }
+                <span class="time">{clock(time)}</span>
+                <button class="time" aria-label="Toggle remaining time" onclick={onremaining.clone()}>
+                    {if *remaining { format!("-{}", clock(duration - time)) } else { clock(*duration) }}
+                </button>
+            </>
+        }
     }
 }
 
@@ -1387,7 +1621,7 @@ fn seek_timeline(props: &SeekTimelineProps) -> Html {
 impl App {
     fn controls_view(&self, ctx: &Context<Self>, playback_title: Option<&str>) -> Html {
         let state = &self.view.state;
-        let time = self.scrub.unwrap_or(state.time_pos);
+        let time = self.shown_playhead().time;
         let duration = state.duration;
         let last = state
             .playlist
@@ -1399,14 +1633,10 @@ impl App {
                     <h1 id="playback-title" dir="auto">{title}</h1>
                 }
                 <fieldset class="seek-row" disabled={self.cinema}>
-                    if !self.cinema {
-                        <SeekTimeline {time} {duration} buffered={state.demuxer_cache_time} chapters={state.chapter_list.clone()}
-                            oninput={ctx.link().callback(|value| Msg::Scrub(value, false))} oncommit={ctx.link().callback(|value| Msg::Scrub(value, true))}/>
-                    }
-                    <span class="time">{clock(time)}</span>
-                    <button class="time" aria-label="Toggle remaining time" onclick={self.action(ctx, Action::ToggleRemaining)}>
-                        {if self.view.preferences.remaining { format!("-{}", clock(duration - time)) } else { clock(duration) }}
-                    </button>
+                    <SeekRow playhead={self.shown_playhead()} link={self.playhead.clone()} {duration} chapters={state.chapter_list.clone()}
+                        remaining={self.view.preferences.remaining} cinema={self.cinema}
+                        oninput={ctx.link().callback(|value| Msg::Scrub(value, false))} oncommit={ctx.link().callback(|value| Msg::Scrub(value, true))}
+                        onremaining={self.action(ctx, Action::ToggleRemaining)}/>
                 </fieldset>
                 <div class="control-row">
                     <fieldset class="volume-controls control-group" disabled={self.cinema}>
@@ -1416,7 +1646,7 @@ impl App {
                     <fieldset class="transport-controls" disabled={self.cinema}>
                         <IconButton class="wide-only" label="Previous" icon="previous" onclick={self.action(ctx, Action::Previous)}/>
                         <IconButton class="skip" label="Back 10 seconds" icon="back" onclick={self.action(ctx, Action::SeekBy { delta: -10.0 })}/>
-                        <IconButton class="play" label={if state.pause || state.idle_active { "Play" } else { "Pause" }} icon={if state.pause || state.idle_active { "play" } else { "pause" }} disabled={state.idle_active} onclick={self.action(ctx, Action::TogglePause)}/>
+                        <IconButton class="play" label={if self.paused() || state.idle_active { "Play" } else { "Pause" }} icon={if self.paused() || state.idle_active { "play" } else { "pause" }} disabled={state.idle_active} onclick={self.action(ctx, Action::TogglePause)}/>
                         <IconButton class="skip" label="Forward 10 seconds" icon="forward" onclick={self.action(ctx, Action::SeekBy { delta: 10.0 })}/>
                         <IconButton class="wide-only" label="Next" icon="next" disabled={last && !reel_model::repeats(&state.loop_playlist)} onclick={self.action(ctx, Action::Next)}/>
                     </fieldset>

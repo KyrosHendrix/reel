@@ -154,6 +154,8 @@ pub struct PlayerState {
     pub seeking: bool,
     pub paused_for_cache: bool,
     pub video_params: Option<VideoParams>,
+    #[serde(default)]
+    pub vo_configured: bool,
     pub audio_delay: f64,
     pub sub_delay: f64,
     pub panscan: f64,
@@ -182,6 +184,7 @@ impl Default for PlayerState {
             seeking: false,
             paused_for_cache: false,
             video_params: None,
+            vo_configured: false,
             audio_delay: 0.0,
             sub_delay: 0.0,
             panscan: 0.0,
@@ -250,6 +253,7 @@ impl PlayerState {
             "playlist" => set!(playlist),
             "seeking" => set!(seeking),
             "paused-for-cache" => set!(paused_for_cache),
+            "vo-configured" => set!(vo_configured),
             "audio-delay" => set!(audio_delay),
             "sub-delay" => set!(sub_delay),
             "panscan" => set!(panscan),
@@ -315,6 +319,10 @@ impl AspectRatio {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct View {
     pub revision: u64,
+    #[serde(default)]
+    pub queue_revision: u64,
+    #[serde(default)]
+    pub queue_omitted: bool,
     pub state: PlayerState,
     pub preferences: Preferences,
     pub saved_playlists: Arc<[String]>,
@@ -326,6 +334,31 @@ pub struct View {
     pub credits_start: Option<f64>,
     #[serde(default)]
     pub no_intro: Option<NoIntroReason>,
+}
+
+impl View {
+    pub fn without_queue(&self) -> Self {
+        Self {
+            queue_omitted: true,
+            state: PlayerState {
+                playlist: Arc::default(),
+                ..self.state.clone()
+            },
+            ..self.clone()
+        }
+    }
+
+    pub fn restore_queue(&mut self, known: &View) -> bool {
+        if !self.queue_omitted {
+            return true;
+        }
+        if self.queue_revision != known.queue_revision {
+            return false;
+        }
+        self.state.playlist = known.state.playlist.clone();
+        self.queue_omitted = false;
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

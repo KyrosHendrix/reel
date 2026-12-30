@@ -258,6 +258,36 @@ pub fn accept_revision(current: Option<u64>, next: u64) -> bool {
     current.is_none_or(|revision| next > revision)
 }
 
+const FULL_QUEUE_ROWS: usize = 60;
+const QUEUE_ROW_STEP: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueScroll {
+    first: usize,
+    visible: usize,
+}
+
+impl QueueScroll {
+    pub fn at(first: usize, visible: usize) -> Self {
+        Self {
+            first: first / QUEUE_ROW_STEP * QUEUE_ROW_STEP,
+            visible: visible.next_multiple_of(QUEUE_ROW_STEP),
+        }
+    }
+
+    pub fn rendered(self, total: usize) -> std::ops::Range<usize> {
+        if total <= FULL_QUEUE_ROWS {
+            return 0..total;
+        }
+        let end = (self.first + self.visible + 2 * QUEUE_ROW_STEP).min(total);
+        let start = self
+            .first
+            .min(end.saturating_sub(self.visible))
+            .saturating_sub(QUEUE_ROW_STEP);
+        start..end
+    }
+}
+
 pub fn record_progress(
     latest: &mut Option<PlaybackProgress>,
     view: Option<&mut View>,
@@ -353,6 +383,7 @@ mod tests {
     }
 
     use super::*;
+    use reel_model::PlayerState;
     use serde_json::json;
 
     #[test]
@@ -715,5 +746,48 @@ mod tests {
         assert!(state.is_visible());
 
         assert!(!state.wake(301.0));
+    }
+
+    #[test]
+    fn a_long_queue_renders_only_the_rows_around_the_scroll_position() {
+        assert_eq!(QueueScroll::at(0, 15).rendered(60), 0..60);
+        for (first, visible, total) in [
+            (0, 15, 61),
+            (0, 15, 1500),
+            (733, 15, 1500),
+            (1485, 15, 1500),
+            (9999, 40, 90),
+        ] {
+            let rows = QueueScroll::at(first, visible).rendered(total);
+            let last = (first + visible).min(total);
+            assert!(
+                rows.start <= last.saturating_sub(visible),
+                "{first}: {rows:?}"
+            );
+            assert!(rows.end >= last && rows.end <= total, "{first}: {rows:?}");
+            assert!(rows.len() <= visible + 50, "{first}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn an_omitted_queue_is_restored_only_from_the_same_queue() {
+        let known = View {
+            queue_revision: 4,
+            state: PlayerState {
+                playlist: serde_json::from_str(r#"[{"id":9,"filename":"a.mkv"}]"#).unwrap(),
+                ..PlayerState::default()
+            },
+            ..View::default()
+        };
+        let sent = serde_json::to_string(&known.without_queue()).unwrap();
+        let mut received: View = serde_json::from_str(&sent).unwrap();
+        assert!(received.state.playlist.is_empty());
+        assert!(received.restore_queue(&known));
+        assert_eq!(received, known);
+        let mut newer = View {
+            queue_revision: 5,
+            ..known.without_queue()
+        };
+        assert!(!newer.restore_queue(&known));
     }
 }

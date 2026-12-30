@@ -20,8 +20,7 @@ futures-util = "0.3"
 web-sys = { version = "0.3", features = [
   "Window", "Document", "Element", "HtmlElement", "HtmlInputElement",
   "HtmlDialogElement", "KeyboardEvent", "PointerEvent", "WheelEvent",
-  "ClipboardEvent", "DataTransfer", "DomRect", "ResizeObserver", "Storage", "Screen",
-  "ScrollIntoViewOptions", "ScrollLogicalPosition"
+  "ClipboardEvent", "DataTransfer", "DomRect", "ResizeObserver", "Storage", "Screen"
 ] }
 
 [profile.release]

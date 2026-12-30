@@ -26,6 +26,7 @@ pub const OBSERVED: &[&str] = &[
     "paused-for-cache",
     "demuxer-cache-time",
     "video-params",
+    "vo-configured",
     "audio-delay",
     "sub-delay",
     "panscan",
@@ -37,6 +38,13 @@ const SPEEDS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0];
 
 pub trait Transport {
     fn request(&mut self, command: Value) -> Result<Value, String>;
+
+    fn request_all(&mut self, commands: Vec<Value>) -> Vec<Result<Value, String>> {
+        commands
+            .into_iter()
+            .map(|command| self.request(command))
+            .collect()
+    }
 }
 
 struct EarlySeeks {
@@ -117,6 +125,8 @@ impl<T: Transport> Player<T> {
     pub fn view(&self) -> View {
         View {
             revision: self.revision,
+            queue_revision: 0,
+            queue_omitted: false,
             state: self.state.clone(),
             preferences: self.preferences.clone(),
             saved_playlists: self.queue.names.clone(),
@@ -213,12 +223,12 @@ impl<T: Transport> Player<T> {
     }
 
     pub fn initialize(&mut self, files: Vec<String>) -> Result<(), String> {
-        for name in OBSERVED {
-            let value = self
-                .transport
-                .request(json!(["get_property", name]))
-                .unwrap_or(Value::Null);
-            self.state.apply(name, value);
+        let reads = OBSERVED
+            .iter()
+            .map(|name| json!(["get_property", name]))
+            .collect();
+        for (name, value) in OBSERVED.iter().zip(self.transport.request_all(reads)) {
+            self.state.apply(name, value.unwrap_or(Value::Null));
         }
         self.set("volume", json!(self.preferences.volume))?;
         self.apply_appearance()?;
@@ -231,6 +241,10 @@ impl<T: Transport> Player<T> {
             })?;
         }
         Ok(())
+    }
+
+    pub fn show_video(&mut self) -> Result<(), String> {
+        self.set("force-window", json!("yes"))
     }
 
     pub fn migrate(&mut self, legacy: LegacyPreferences) -> Result<(), String> {
@@ -310,8 +324,12 @@ impl<T: Transport> Player<T> {
     }
 
     fn refresh(&mut self, names: &[&str]) {
-        for name in names {
-            match self.transport.request(json!(["get_property", name])) {
+        let commands = names
+            .iter()
+            .map(|name| json!(["get_property", name]))
+            .collect();
+        for (name, value) in names.iter().zip(self.transport.request_all(commands)) {
+            match value {
                 Ok(Value::Null) => {}
                 Ok(value) => {
                     self.state.apply(name, value);
@@ -573,14 +591,31 @@ impl<T: Transport> Player<T> {
                 }
             }
             Action::TogglePause if !self.state.idle_active => {
-                self.refresh(&["pause", "time-pos"]);
-                if self.state.pause
-                    && self.state.duration > 0.0
-                    && self.state.time_pos >= self.state.duration - 0.25
-                {
-                    self.seek(json!(0), "absolute")?;
+                let near_end = |state: &PlayerState, seconds| {
+                    state.duration > 0.0 && state.time_pos >= state.duration - seconds
+                };
+                if near_end(&self.state, 1.0) {
+                    self.refresh(&["pause", "time-pos"]);
+                    if self.state.pause && near_end(&self.state, 0.25) {
+                        self.seek(json!(0), "absolute")?;
+                    }
+                    self.set("pause", json!(!self.state.pause))?;
+                } else {
+                    let mut answers = self
+                        .transport
+                        .request_all(vec![
+                            json!(["cycle", "pause"]),
+                            json!(["get_property", "pause"]),
+                        ])
+                        .into_iter();
+                    answers.next().unwrap_or(Ok(Value::Null))?;
+                    let paused = answers
+                        .next()
+                        .and_then(|answer| answer.ok()?.as_bool())
+                        .unwrap_or(!self.state.pause);
+                    self.state.apply("pause", json!(paused));
+                    self.paused_by_person = paused;
                 }
-                self.set("pause", json!(!self.state.pause))?;
             }
             Action::SeekBy { delta } if !self.state.idle_active => {
                 finite(delta)?;

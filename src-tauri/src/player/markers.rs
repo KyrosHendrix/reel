@@ -4,11 +4,12 @@ use reel_model::{IntroRange, NoIntroReason};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const RATE: usize = 8000;
@@ -96,30 +97,75 @@ pub fn edit_store(
     write_json(store, &entries)
 }
 
+pub struct Analyzer {
+    media: mpsc::Sender<Option<String>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Analyzer {
+    pub fn new(media: mpsc::Sender<Option<String>>, thread: std::thread::JoinHandle<()>) -> Self {
+        Self { media, thread }
+    }
+
+    pub fn analyze(&self, media: String) {
+        let _ = self.media.send(Some(media));
+    }
+
+    pub fn interrupt(&self) {
+        let _ = self.media.send(None);
+    }
+
+    pub fn stop(self) {
+        drop(self.media);
+        let _ = self.thread.join();
+    }
+}
+
 pub fn spawn_analyzer(
     mpv: PathBuf,
     store: PathBuf,
     deliver: impl Fn(String, Markers) + Send + 'static,
-) -> mpsc::Sender<String> {
-    let (sender, receiver) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
+) -> Analyzer {
+    let (sender, receiver) = mpsc::channel::<Option<String>>();
+    let thread = std::thread::spawn(move || {
         let mut prints = Prints::default();
         let mut queued: Option<String> = None;
-        while let Some(media) = queued.take().or_else(|| receiver.recv().ok()) {
+        while let Some(media) = queued.take().or_else(|| receiver.iter().flatten().next()) {
             let newer = RefCell::new(None);
-            let superseded = || {
-                while let Ok(next) = receiver.try_recv() {
-                    *newer.borrow_mut() = Some(next);
-                }
-                newer.borrow().as_ref().is_some_and(|next| *next != media)
+            let mut find = |wanted: &str, found_intro: &dyn Fn(Markers)| {
+                markers_for(&mpv, &store, wanted, &mut prints, found_intro, &|| {
+                    let stopped = loop {
+                        match receiver.try_recv() {
+                            Ok(next) => *newer.borrow_mut() = Some(next),
+                            Err(mpsc::TryRecvError::Empty) => break false,
+                            Err(mpsc::TryRecvError::Disconnected) => break true,
+                        }
+                    };
+                    stopped
+                        || newer
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|next: &Option<String>| next.as_deref() != Some(wanted))
+                })
             };
-            if let Some(markers) = markers_for(&mpv, &store, &media, &mut prints, &superseded) {
+            if let Some(markers) = find(&media, &|markers| deliver(media.clone(), markers)) {
                 deliver(media.clone(), markers);
+                if let Some(next) = next_episode(&media).filter(|_| newer.borrow().is_none()) {
+                    find(&next, &|_| {});
+                }
             }
-            queued = newer.into_inner();
+            queued = newer.into_inner().flatten();
         }
     });
-    sender
+    Analyzer::new(sender, thread)
+}
+
+fn next_episode(media: &str) -> Option<String> {
+    if media.contains("://") {
+        return None;
+    }
+    let next = later_episodes(Path::new(media)).into_iter().next()?;
+    Some(next.to_string_lossy().into_owned())
 }
 
 fn markers_for(
@@ -127,8 +173,10 @@ fn markers_for(
     store: &Path,
     media: &str,
     prints: &mut Prints,
+    found_intro: &dyn Fn(Markers),
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Markers> {
+    prints.failed.clear();
     if media.contains("://") {
         return Some(Markers::without_intro(NoIntroReason::NotLocal));
     }
@@ -153,24 +201,39 @@ fn markers_for(
     if let Some(markers) = previous.filter(|markers| markers.current(&own, &partners, &ids)) {
         return Some(markers.clone());
     }
-    let (mut markers, complete) = analyze(mpv, path, &partners, &known, prints, cancelled)?;
-    if cancelled() {
-        return None;
-    }
-    markers.version = VERSION;
-    markers.size = own.size;
-    markers.modified = own.modified;
-    markers.partners = partners;
-    markers.learned = ids;
     let same_file = |entry: &Markers| {
         entry.intro_dismissed && (entry.size, entry.modified) == (own.size, own.modified)
     };
-    markers.intro_dismissed = previous.is_some_and(same_file);
+    let identified = |markers: Markers| Markers {
+        version: VERSION,
+        size: own.size,
+        modified: own.modified,
+        partners: partners.clone(),
+        learned: ids.clone(),
+        intro_dismissed: previous.is_some_and(same_file),
+        ..markers
+    };
+    let ignored_since = || {
+        let stored: BTreeMap<String, Markers> = read_json_or_default(store).unwrap_or_default();
+        stored.get(media).is_some_and(same_file)
+    };
+    let found = |markers: &Markers| {
+        let mut markers = identified(markers.clone());
+        markers.intro_dismissed |= ignored_since();
+        found_intro(markers);
+    };
+    let (markers, complete) = analyze(mpv, path, &partners, &known, prints, &found, cancelled)?;
+    if cancelled() {
+        return None;
+    }
+    let mut markers = identified(markers);
     if complete {
         let _ = edit_store(store, |entries| {
             markers.intro_dismissed |= entries.get(media).is_some_and(same_file);
             entries.insert(media.to_string(), markers.clone());
         });
+    } else {
+        markers.intro_dismissed |= ignored_since();
     }
     let compared = markers.matched.is_none() && !markers.intro_dismissed;
     if let (Some(show), Some(range), true) = (show, markers.intro, compared && complete) {
@@ -189,6 +252,7 @@ fn analyze(
     partners: &[Stamp],
     known: &[LearnedIntro],
     prints: &mut Prints,
+    found_intro: &dyn Fn(&Markers),
     cancelled: &dyn Fn() -> bool,
 ) -> Option<(Markers, bool)> {
     let mut markers = Markers::default();
@@ -205,50 +269,29 @@ fn analyze(
         };
         return Some((Markers::without_intro(reason), complete));
     }
-    let unreadable =
-        || (!cancelled()).then(|| (Markers::without_intro(NoIntroReason::Unreadable), false));
+    let compared: Vec<&Path> = partners
+        .iter()
+        .map(|partner| Path::new(&partner.path))
+        .collect();
+    let compared_heads = &compared[..compared.len().min(2)];
+    let heads: Vec<_> = std::iter::once(&path)
+        .chain(compared_heads)
+        .map(|media| (*media, false))
+        .collect();
+    prints.load(mpv, &heads, cancelled);
     let Ok(head) = prints.get(mpv, path, false, cancelled) else {
-        return unreadable();
+        return (!cancelled()).then(|| (Markers::without_intro(NoIntroReason::Unreadable), false));
     };
-    let tail = if partners.is_empty() {
-        None
-    } else {
-        let Ok(tail) = prints.get(mpv, path, true, cancelled) else {
-            return unreadable();
-        };
-        Some(tail)
-    };
-    for (tried, partner) in partners.iter().enumerate() {
-        let Some(tail) = &tail else {
-            break;
-        };
-        let partner = Path::new(&partner.path);
-        if tried < 2 {
-            let other = prints.get(mpv, partner, false, cancelled);
-            complete &= other.is_ok();
-            if let Ok(other) = other {
-                if let Some(range) = shared_intro(&head, &other) {
-                    let longer = markers
-                        .intro
-                        .is_none_or(|known| range.end - range.start > known.end - known.start);
-                    if longer {
-                        markers.intro = Some(range);
-                    }
-                }
+    for partner in compared_heads {
+        let other = prints.get(mpv, partner, false, cancelled);
+        complete &= other.is_ok();
+        if let Some(range) = other.ok().and_then(|other| shared_intro(&head, &other)) {
+            let longer = markers
+                .intro
+                .is_none_or(|known| range.end - range.start > known.end - known.start);
+            if longer {
+                markers.intro = Some(range);
             }
-        }
-        if markers.credits.is_none() {
-            let other = prints.get(mpv, partner, true, cancelled);
-            complete &= other.is_ok();
-            if let Ok(other) = other {
-                markers.credits = shared_credits(tail, &other);
-            }
-        }
-        if cancelled() {
-            return None;
-        }
-        if tried >= 1 && markers.credits.is_some() {
-            break;
         }
     }
     if markers.intro.is_none() {
@@ -263,6 +306,30 @@ fn analyze(
             });
         }
     }
+    if cancelled() {
+        return None;
+    }
+    let Some(first) = compared.first() else {
+        return Some((markers, complete));
+    };
+    if markers.intro.is_some() {
+        found_intro(&markers);
+    }
+    prints.load(mpv, &[(path, true), (first, true)], cancelled);
+    let Ok(tail) = prints.get(mpv, path, true, cancelled) else {
+        return (!cancelled()).then_some((markers, false));
+    };
+    for partner in compared {
+        let other = prints.get(mpv, partner, true, cancelled);
+        complete &= other.is_ok();
+        markers.credits = other.ok().and_then(|other| shared_credits(&tail, &other));
+        if cancelled() {
+            return None;
+        }
+        if markers.credits.is_some() {
+            break;
+        }
+    }
     Some((markers, complete))
 }
 
@@ -275,9 +342,30 @@ struct Print {
 #[derive(Default)]
 struct Prints {
     recent: VecDeque<(Stamp, bool, Rc<Print>)>,
+    failed: Vec<(Stamp, bool)>,
 }
 
 impl Prints {
+    fn recall(&mut self, key: &Stamp, tail: bool) -> Option<Rc<Print>> {
+        let index = self
+            .recent
+            .iter()
+            .position(|(known, is_tail, _)| known == key && *is_tail == tail)?;
+        let entry = self.recent.remove(index)?;
+        let print = entry.2.clone();
+        self.recent.push_back(entry);
+        Some(print)
+    }
+
+    fn keep(&mut self, key: Stamp, tail: bool, print: Print) -> Rc<Print> {
+        let print = Rc::new(print);
+        if self.recent.len() >= RECENT_PRINTS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((key, tail, print.clone()));
+        print
+    }
+
     fn get(
         &mut self,
         mpv: &Path,
@@ -286,36 +374,115 @@ impl Prints {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Rc<Print>, String> {
         let key = stamp(media).ok_or("The file is unavailable")?;
-        if let Some((_, _, print)) = self
-            .recent
+        if let Some(print) = self.recall(&key, tail) {
+            return Ok(print);
+        }
+        if self.failed.contains(&(key.clone(), tail)) {
+            return Err(format!("Could not decode again {}", media.display()));
+        }
+        let print = decode(mpv, media, tail, 1, cancelled)?;
+        Ok(self.keep(key, tail, print))
+    }
+
+    fn load(&mut self, mpv: &Path, wanted: &[(&Path, bool)], cancelled: &dyn Fn() -> bool) {
+        let missing: Vec<(Stamp, &Path, bool)> = wanted
             .iter()
-            .find(|(known, is_tail, _)| *known == key && *is_tail == tail)
-        {
-            return Ok(print.clone());
+            .filter_map(|&(media, tail)| Some((stamp(media)?, media, tail)))
+            .filter(|(key, _, tail)| self.recall(key, *tail).is_none())
+            .collect();
+        let stop = AtomicBool::new(false);
+        let parallel = missing.len() as u32;
+        let decoded: Vec<_> = std::thread::scope(|scope| {
+            let decoders: Vec<_> = missing
+                .iter()
+                .map(|&(_, media, tail)| {
+                    let stop = &stop;
+                    scope.spawn(move || {
+                        let cancelled = || stop.load(Ordering::Relaxed);
+                        decode(mpv, media, tail, parallel, &cancelled)
+                    })
+                })
+                .collect();
+            while decoders.iter().any(|decoder| !decoder.is_finished()) {
+                if cancelled() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            decoders
+                .into_iter()
+                .map(|decoder| decoder.join().ok()?.ok())
+                .collect()
+        });
+        let stopped = cancelled();
+        for ((key, _, tail), print) in missing.into_iter().zip(decoded) {
+            match print {
+                Some(print) => {
+                    self.keep(key, tail, print);
+                }
+                None if stopped => {}
+                None => self.failed.push((key, tail)),
+            }
         }
-        let print = Rc::new(decode(mpv, media, tail, cancelled)?);
-        if self.recent.len() >= RECENT_PRINTS {
-            self.recent.pop_front();
-        }
-        self.recent.push_back((key, tail, print.clone()));
-        Ok(print)
     }
 }
 
-fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+fn read_all(
+    pipe: Option<impl Read + Send + 'static>,
+    received: Arc<AtomicUsize>,
+) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+        let Some(mut pipe) = pipe else {
+            return bytes;
+        };
+        let mut chunk = vec![0; 1 << 16];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => return bytes,
+                Ok(count) => {
+                    bytes.extend_from_slice(&chunk[..count]);
+                    received.fetch_add(count, Ordering::Relaxed);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return bytes,
+            }
         }
-        bytes
     })
+}
+
+struct DecodeLimit {
+    started: Instant,
+    progressed: Instant,
+    received: usize,
+    parallel: u32,
+}
+
+impl DecodeLimit {
+    fn new(started: Instant, parallel: u32) -> Self {
+        Self {
+            started,
+            progressed: started,
+            received: 0,
+            parallel,
+        }
+    }
+
+    fn reached(&mut self, received: usize, now: Instant) -> bool {
+        if received != self.received {
+            self.received = received;
+            self.progressed = now;
+        }
+        now - self.progressed >= DECODE_TIMEOUT
+            || now - self.started >= DECODE_TIMEOUT * self.parallel
+    }
 }
 
 fn decode(
     mpv: &Path,
     media: &Path,
     tail: bool,
+    parallel: u32,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Print, String> {
     let mut command = Command::new(mpv);
@@ -327,6 +494,9 @@ fn decode(
         "--audio-channels=mono",
         "--audio-samplerate=8000",
         "--hr-seek=yes",
+        "--load-scripts=no",
+        "--vo=null",
+        "--ad-queue-enable=yes",
         "--of=s16le",
         "--oac=pcm_s16le",
         "--term-playing-msg=REEL_DURATION=${=duration}",
@@ -350,19 +520,20 @@ fn decode(
     }
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     crate::job::kill_with_reel(&child);
-    let output = read_all(child.stdout.take());
-    let errors = read_all(child.stderr.take());
-    let deadline = Instant::now() + DECODE_TIMEOUT;
+    let received = Arc::new(AtomicUsize::new(0));
+    let output = read_all(child.stdout.take(), received.clone());
+    let errors = read_all(child.stderr.take(), Arc::default());
+    let mut limit = DecodeLimit::new(Instant::now(), parallel);
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             break status;
         }
-        if cancelled() || Instant::now() >= deadline {
+        if cancelled() || limit.reached(received.load(Ordering::Relaxed), Instant::now()) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("Stopped decoding {}", media.display()));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
     };
     let output = output.join().unwrap_or_default();
     let errors = errors.join().unwrap_or_default();
@@ -498,6 +669,23 @@ impl Fft {
     }
 }
 
+fn share_work<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    std::thread::scope(|scope| {
+        let work = &work;
+        let workers: Vec<_> = (0..count)
+            .map(|index| scope.spawn(move || work(index)))
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    })
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |count| count.get().min(8))
+}
+
 fn fingerprint(samples: &[f32]) -> Vec<Option<u32>> {
     if samples.len() < WINDOW {
         return Vec::new();
@@ -512,41 +700,45 @@ fn fingerprint(samples: &[f32]) -> Vec<Option<u32>> {
         })
         .collect();
     let fft = Fft::new(WINDOW);
-    let mut re = vec![0.0; WINDOW];
-    let mut im = vec![0.0; WINDOW];
-    let mut previous: Option<[f32; BANDS - 1]> = None;
-    let mut prints = Vec::with_capacity((samples.len() - WINDOW) / HOP + 1);
-    for start in (0..=samples.len() - WINDOW).step_by(HOP) {
-        let frame = &samples[start..start + WINDOW];
-        let rms = (frame.iter().map(|x| x * x).sum::<f32>() / WINDOW as f32).sqrt();
-        if rms <= SILENCE_RMS {
-            prints.push(None);
-            previous = None;
-            continue;
-        }
-        for ((re, sample), window) in re.iter_mut().zip(frame).zip(&hann) {
-            *re = sample * window;
-        }
-        im.fill(0.0);
-        fft.run(&mut re, &mut im);
-        let mut energy = [0.0; BANDS];
-        for (energy, edge) in energy.iter_mut().zip(edges.windows(2)) {
-            *energy = (edge[0]..edge[1])
-                .map(|k| re[k] * re[k] + im[k] * im[k])
-                .sum();
-        }
-        let mut difference = [0.0; BANDS - 1];
-        for band in 0..BANDS - 1 {
-            difference[band] = energy[band] - energy[band + 1];
-        }
-        prints.push(previous.map(|previous| {
-            (0..BANDS - 1).fold(0u32, |bits, band| {
-                bits | (((difference[band] - previous[band]) > 0.0) as u32) << band
+    let frames = (samples.len() - WINDOW) / HOP + 1;
+    let part = frames.div_ceil(cores());
+    let differences: Vec<Option<[f32; BANDS - 1]>> = share_work(frames.div_ceil(part), |index| {
+        let mut re = vec![0.0; WINDOW];
+        let mut im = vec![0.0; WINDOW];
+        (index * part..frames.min((index + 1) * part))
+            .map(|frame| {
+                let frame = &samples[frame * HOP..frame * HOP + WINDOW];
+                let rms = (frame.iter().map(|x| x * x).sum::<f32>() / WINDOW as f32).sqrt();
+                if rms <= SILENCE_RMS {
+                    return None;
+                }
+                for ((re, sample), window) in re.iter_mut().zip(frame).zip(&hann) {
+                    *re = sample * window;
+                }
+                im.fill(0.0);
+                fft.run(&mut re, &mut im);
+                let mut energy = [0.0; BANDS];
+                for (energy, edge) in energy.iter_mut().zip(edges.windows(2)) {
+                    *energy = (edge[0]..edge[1])
+                        .map(|k| re[k] * re[k] + im[k] * im[k])
+                        .sum();
+                }
+                Some(std::array::from_fn(|band| energy[band] - energy[band + 1]))
             })
-        }));
-        previous = Some(difference);
-    }
-    prints
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    (0..frames)
+        .map(|index| {
+            let previous = differences[index.checked_sub(1)?]?;
+            let current = differences[index]?;
+            Some((0..BANDS - 1).fold(0u32, |bits, band| {
+                bits | (((current[band] - previous[band]) > 0.0) as u32) << band
+            }))
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -598,14 +790,21 @@ fn longest_shared(
     accept: impl Fn(&Shared) -> bool,
 ) -> Option<Shared> {
     let (a_phases, b_phases) = (Phases::of(a), Phases::of(b));
-    let mut scores: Vec<(isize, u32)> = (-(b.len() as isize) + 1..a.len() as isize)
-        .map(|shift| {
-            let a_frames = a_phases.from(shift.max(0) as usize);
-            let b_frames = b_phases.from((-shift).max(0) as usize);
-            (shift, similar_frames(a_frames, b_frames))
-        })
-        .filter(|(_, hits)| *hits >= 16)
-        .collect();
+    let score = |shift: isize| {
+        let a_frames = a_phases.from(shift.max(0) as usize);
+        let b_frames = b_phases.from((-shift).max(0) as usize);
+        (shift, similar_frames(a_frames, b_frames))
+    };
+    let first = 1 - b.len() as isize;
+    let last = a.len() as isize;
+    let mut scores: Vec<(isize, u32)> = share_work(cores(), |offset| {
+        (first + offset as isize..last)
+            .step_by(cores())
+            .map(score)
+            .filter(|(_, hits)| *hits >= 16)
+            .collect::<Vec<_>>()
+    })
+    .concat();
     scores.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
     let shifts: HashSet<isize> = scores
         .iter()
@@ -1173,7 +1372,15 @@ mod tests {
         fn analyze(&mut self, media: &str) -> Markers {
             let missing_mpv = self.root.join("no-mpv.exe");
             let store = self.root.join("markers.json");
-            markers_for(&missing_mpv, &store, media, &mut self.prints, &|| false).unwrap()
+            markers_for(
+                &missing_mpv,
+                &store,
+                media,
+                &mut self.prints,
+                &|_| {},
+                &|| false,
+            )
+            .unwrap()
         }
 
         fn save_intros(&self, ranges: &[(&str, f64, f64)]) {
@@ -1202,6 +1409,96 @@ mod tests {
         let range = markers.intro.expect("intro");
         assert!((range.start - start).abs() < 1.0, "{range:?}");
         assert!((range.end - start - 40.0).abs() < 1.0, "{range:?}");
+    }
+
+    #[test]
+    fn a_shared_intro_is_reported_before_the_credits_are_compared() {
+        let mut shelf = Shelf::new("early-intro");
+        let first = shelf.add("Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        shelf.add("Show.S01E02.mkv", &with_theme(3, 7, 45.0));
+        shelf.prints.recent.retain(|(_, tail, _)| !tail);
+        let early = RefCell::new(Vec::new());
+        let result = markers_for(
+            &shelf.root.join("no-mpv.exe"),
+            &shelf.root.join("markers.json"),
+            &first,
+            &mut shelf.prints,
+            &|markers| early.borrow_mut().push(markers),
+            &|| false,
+        )
+        .unwrap();
+        assert_intro(&early.borrow()[0], 25.0);
+        assert_intro(&result, 25.0);
+        assert!(!shelf.root.join("markers.json").exists());
+    }
+
+    #[test]
+    fn an_intro_ignored_during_the_analysis_is_not_reported_early() {
+        let mut shelf = Shelf::new("ignored-early");
+        let first = shelf.add("Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        shelf.add("Show.S01E02.mkv", &with_theme(3, 7, 45.0));
+        shelf.prints.recent.retain(|(_, tail, _)| !tail);
+        let store = shelf.root.join("markers.json");
+        let own = stamp(Path::new(&first)).unwrap();
+        let ignore = || {
+            let ignored = Markers {
+                size: own.size,
+                modified: own.modified,
+                intro_dismissed: true,
+                ..Markers::default()
+            };
+            write_json(&store, &BTreeMap::from([(first.clone(), ignored)])).unwrap();
+            false
+        };
+        let early = RefCell::new(Vec::new());
+        let result = markers_for(
+            &shelf.root.join("no-mpv.exe"),
+            &store,
+            &first,
+            &mut shelf.prints,
+            &|markers| early.borrow_mut().push(markers),
+            &ignore,
+        )
+        .unwrap();
+        assert!(early.borrow()[0].intro_dismissed);
+        assert!(result.intro_dismissed);
+    }
+
+    #[test]
+    fn parallel_decoders_share_more_time_but_a_stalled_one_stops() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut alone = DecodeLimit::new(start, 1);
+        assert!(!alone.reached(10, after(89)));
+        assert!(alone.reached(20, after(90)));
+        let mut slow = DecodeLimit::new(start, 3);
+        assert!(!slow.reached(10, after(80)));
+        assert!(!slow.reached(20, after(160)));
+        assert!(!slow.reached(30, after(240)));
+        assert!(slow.reached(40, after(270)));
+        let mut stalled = DecodeLimit::new(start, 3);
+        assert!(!stalled.reached(0, after(89)));
+        assert!(stalled.reached(0, after(90)));
+    }
+
+    #[test]
+    fn an_episode_that_cannot_be_decoded_is_tried_once_in_each_analysis() {
+        let mut shelf = Shelf::new("failed-decode");
+        let media = shelf.add("Show.S01E01.mkv", &with_theme(1, 7, 25.0));
+        shelf.prints.recent.clear();
+        let (mpv, media) = (shelf.root.join("no-mpv.exe"), Path::new(&media));
+        let attempted = |prints: &mut Prints| {
+            let error = prints.get(&mpv, media, false, &|| false).err().unwrap();
+            !error.starts_with("Could not decode again")
+        };
+        assert!(attempted(&mut shelf.prints));
+        shelf.prints.load(&mpv, &[(media, false)], &|| false);
+        assert!(!attempted(&mut shelf.prints));
+        let missing = shelf.root.join("missing.mkv");
+        shelf.analyze(missing.to_str().unwrap());
+        assert!(attempted(&mut shelf.prints));
+        shelf.prints.load(&mpv, &[(media, false)], &|| true);
+        assert!(attempted(&mut shelf.prints));
     }
 
     #[test]
@@ -1440,9 +1737,15 @@ mod tests {
             .iter()
             .filter_map(|partner| stamp(partner))
             .collect();
-        let result = analyze(&mpv, &media, &stamps, &[], &mut Prints::default(), &|| {
-            false
-        });
+        let result = analyze(
+            &mpv,
+            &media,
+            &stamps,
+            &[],
+            &mut Prints::default(),
+            &|_| {},
+            &|| false,
+        );
         println!("{:?} in {:?}", result, started.elapsed());
     }
 }
