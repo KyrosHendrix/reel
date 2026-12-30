@@ -512,7 +512,10 @@ fn parse_season_episode_token(token: &str) -> Option<String> {
             let season: u32 = season_digits.parse().ok()?;
             let ep: u32 = ep_digits.parse().ok()?;
             let rest = &token[j..];
-            if rest.is_empty() {
+            let revision = rest.strip_prefix(['v', 'V']).filter(|digits| {
+                (1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+            });
+            if rest.is_empty() || revision.is_some() {
                 return Some(format!("S{season:02}E{ep:02}"));
             }
             let rest_trimmed = rest.strip_prefix('-').unwrap_or(rest);
@@ -730,6 +733,15 @@ mod tests {
             display_title("[Judas] Vinland Saga - S02E04 [1080p][HEVC x265 10bit][Eng-Subs].mkv"),
             "Vinland Saga · S02E04"
         );
+        assert_eq!(
+            display_title("[Judas] Vinland Saga - S02E04v2 [1080p].mkv"),
+            "Vinland Saga · S02E04"
+        );
+        assert_eq!(
+            display_title("Vinland.Saga.S02E04V3.Father.1080p.mkv"),
+            "Vinland Saga · S02E04 · Father"
+        );
+        assert_eq!(display_title("Show S02E04vs.mkv"), "Show S02E04vs");
     }
 
     #[test]
