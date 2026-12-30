@@ -92,7 +92,6 @@ const TECH_TOKENS: &[&str] = &[
     "flac",
     "lpcm",
     "mp3",
-    "opus",
     "vorbis",
     "5.1",
     "7.1",
@@ -110,7 +109,6 @@ const TECH_TOKENS: &[&str] = &[
     "multisub",
     "repack",
     "repack2",
-    "proper",
     "rerip",
     "readnfo",
     "dirfix",
@@ -122,6 +120,19 @@ const TECH_TOKENS: &[&str] = &[
     "rarbg",
     "ettv",
     "eztv",
+];
+
+const TITLE_WORD_TOKENS: &[&str] = &["opus", "proper"];
+
+const SOURCE_TOKENS: &[&str] = &[
+    "web", "dl", "amzn", "nf", "dsnp", "hmax", "atvp", "hulu", "pcok", "pmtp", "hidive",
+];
+
+const CHANNEL_COUNTS: &[&str] = &["1.0", "2.0", "2.1", "5.1", "7.1"];
+
+const VIDEO_CODECS: &[&str] = &[
+    "x264", "x265", "x.264", "x.265", "h264", "h265", "h.264", "h.265", "hevc", "avc", "av1",
+    "vp9", "xvid",
 ];
 
 const CONTEXT_RELEASE_TOKENS: &[&str] = &[
@@ -144,6 +155,7 @@ const CONTEXT_RELEASE_TOKENS: &[&str] = &[
     "multi",
     "audio",
     "internal",
+    "proper",
     "hybrid",
     "extended",
     "unrated",
@@ -203,6 +215,10 @@ pub fn display_title(raw: &str) -> String {
     } else {
         result
     }
+}
+
+pub(crate) fn has_media_extension(name: &str) -> bool {
+    strip_media_extension(name).len() < name.len()
 }
 
 fn strip_media_extension(name: &str) -> &str {
@@ -275,14 +291,22 @@ fn strip_bracket_noise(input: &str) -> String {
 }
 
 fn is_paren_noise(inner: &str) -> bool {
-    let normalized = inner.replace(['.', '_'], " ");
-    let parts: Vec<&str> = normalized.split_whitespace().collect();
+    let parts: Vec<&str> = inner
+        .split(|c: char| c == '_' || c.is_whitespace())
+        .filter(|part| !part.trim_matches('.').is_empty())
+        .collect();
+    let has_opus = parts.iter().any(|part| title_word(part) == Some("opus"));
+    let is_noise = |part: &str| {
+        is_unambiguous_tech_token(part)
+            || is_context_release_token(part)
+            || title_word(part).is_some()
+            || is_crc_hex(part)
+            || part.chars().all(|c| matches!(c, '-' | '+' | '/'))
+    };
     !parts.is_empty()
         && parts.iter().all(|part| {
-            is_unambiguous_tech_token(part)
-                || is_context_release_token(part)
-                || is_crc_hex(part)
-                || part.chars().all(|c| matches!(c, '-' | '+' | '/'))
+            (has_opus && CHANNEL_COUNTS.contains(&trim_punctuation(part)))
+                || part.split('.').all(is_noise)
         })
 }
 
@@ -314,6 +338,9 @@ fn strip_trailing_release_group(tokens: &mut Vec<&str>, dot_separated: bool) {
     let Some(&last) = tokens.last() else {
         return;
     };
+    if parse_season_episode_token(last).is_some() {
+        return;
+    }
     if let Some((head, tail)) = last.rsplit_once('-') {
         if !head.is_empty() && !tail.is_empty() {
             let after_year_or_ep = (tokens.len() >= 2
@@ -371,7 +398,10 @@ fn find_tech_cutoff(tokens: &[&str]) -> usize {
     let mut cutoff = None;
     for i in 1..tokens.len() {
         let is_pair_tech = i + 1 < tokens.len() && is_tech_pair(tokens[i], tokens[i + 1]);
-        if is_unambiguous_tech_token(tokens[i]) || is_pair_tech {
+        if is_unambiguous_tech_token(tokens[i])
+            || is_pair_tech
+            || is_tag_and_not_title_word(tokens, i)
+        {
             cutoff = Some(i);
             break;
         }
@@ -383,6 +413,90 @@ fn find_tech_cutoff(tokens: &[&str]) -> usize {
         cutoff -= 1;
     }
     cutoff
+}
+
+fn is_tag_and_not_title_word(tokens: &[&str], index: usize) -> bool {
+    let Some(word) = title_word(tokens[index]) else {
+        return false;
+    };
+    let (before, after) = (&tokens[..index], &tokens[index + 1..]);
+    let named = before
+        .iter()
+        .rposition(|token| !is_separator(token) && !is_context_release_token(token))
+        .map_or(before, |last| &before[..=last]);
+    if ends_with_year_or_episode(named) {
+        return true;
+    }
+    let follows_year_or_episode =
+        || (1..index).any(|end| ends_with_year_or_episode(&before[..end]));
+    if word == "proper" {
+        trim_punctuation(tokens[index]).starts_with("PROPER")
+            || (after.is_empty() && follows_year_or_episode())
+    } else {
+        let follows_tag = before
+            .last()
+            .is_some_and(|token| is_context_release_token(token));
+        let follows_source = before.last().is_some_and(|token| {
+            let token = trim_punctuation(token);
+            SOURCE_TOKENS
+                .iter()
+                .any(|source| token.eq_ignore_ascii_case(source))
+        });
+        starts_with_channel_count(after)
+            || (follows_source && before.len() > 1)
+            || ((follows_tag || starts_with_video_codec(after)) && follows_year_or_episode())
+    }
+}
+
+fn title_word(token: &str) -> Option<&'static str> {
+    let trimmed = trim_punctuation(token);
+    let word = trimmed.split_once('-').map_or(trimmed, |(word, _)| word);
+    TITLE_WORD_TOKENS
+        .iter()
+        .copied()
+        .find(|known| word.eq_ignore_ascii_case(known))
+}
+
+fn ends_with_year_or_episode(tokens: &[&str]) -> bool {
+    let Some((last, before)) = tokens.split_last() else {
+        return false;
+    };
+    unwrap_year(last).is_some()
+        || find_tv_episode(tokens).is_some_and(|(_, end, _)| end == tokens.len())
+        || (before.len() >= 2
+            && is_separator(before[before.len() - 1])
+            && parse_anime_episode_number(last).is_some())
+}
+
+fn starts_with_channel_count(tokens: &[&str]) -> bool {
+    starts_with_joined(tokens, ".", CHANNEL_COUNTS)
+}
+
+fn starts_with_video_codec(tokens: &[&str]) -> bool {
+    starts_with_joined(tokens, "", VIDEO_CODECS)
+}
+
+fn starts_with_joined(tokens: &[&str], separator: &str, known: &[&str]) -> bool {
+    let part = |index: usize| {
+        let token = trim_punctuation(tokens.get(index)?);
+        Some(
+            token
+                .split('-')
+                .next()
+                .unwrap_or(token)
+                .to_ascii_lowercase(),
+        )
+    };
+    let Some(first) = part(0) else {
+        return false;
+    };
+    known.contains(&first.as_str())
+        || part(1)
+            .is_some_and(|second| known.contains(&format!("{first}{separator}{second}").as_str()))
+}
+
+fn trim_punctuation(token: &str) -> &str {
+    token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'))
 }
 
 fn is_tech_pair(first: &str, second: &str) -> bool {
@@ -408,7 +522,7 @@ fn is_tech_pair(first: &str, second: &str) -> bool {
 }
 
 fn is_unambiguous_tech_token(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+    let trimmed = trim_punctuation(token);
     if trimmed.is_empty() {
         return false;
     }
@@ -425,7 +539,7 @@ fn is_unambiguous_tech_token(token: &str) -> bool {
 }
 
 fn is_context_release_token(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+    let trimmed = trim_punctuation(token);
     if trimmed.is_empty() {
         return false;
     }
@@ -488,6 +602,25 @@ fn trim_edge_separators<'a>(mut tokens: &'a [&'a str]) -> &'a [&'a str] {
     tokens
 }
 
+fn split_episode_number(text: &str) -> Option<(u32, &str)> {
+    let (digits, rest) = split_leading_digits(text);
+    if !(1..=3).contains(&digits.len()) {
+        return None;
+    }
+    let after_revision = rest.strip_prefix(['v', 'V']).and_then(|revision| {
+        let (digits, rest) = split_leading_digits(revision);
+        (1..=2).contains(&digits.len()).then_some(rest)
+    });
+    Some((digits.parse().ok()?, after_revision.unwrap_or(rest)))
+}
+
+fn split_leading_digits(text: &str) -> (&str, &str) {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    text.split_at(end)
+}
+
 fn parse_season_episode_token(token: &str) -> Option<String> {
     let bytes = token.as_bytes();
     if bytes.len() >= 4 && bytes[0].eq_ignore_ascii_case(&b's') {
@@ -500,33 +633,18 @@ fn parse_season_episode_token(token: &str) -> Option<String> {
             && i < bytes.len()
             && bytes[i].eq_ignore_ascii_case(&b'e')
         {
-            let ep_start = i + 1;
-            let mut j = ep_start;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let ep_digits = &token[ep_start..j];
-            if !(1..=3).contains(&ep_digits.len()) {
-                return None;
-            }
             let season: u32 = season_digits.parse().ok()?;
-            let ep: u32 = ep_digits.parse().ok()?;
-            let rest = &token[j..];
+            let (ep, rest) = split_episode_number(&token[i + 1..])?;
             if rest.is_empty() {
                 return Some(format!("S{season:02}E{ep:02}"));
             }
-            let rest_trimmed = rest.strip_prefix('-').unwrap_or(rest);
-            let second_digits = rest_trimmed
-                .strip_prefix('e')
-                .or_else(|| rest_trimmed.strip_prefix('E'))
-                .or_else(|| rest.starts_with('-').then_some(rest_trimmed));
-            if let Some(second_digits) = second_digits {
-                if (1..=3).contains(&second_digits.len())
-                    && second_digits.bytes().all(|b| b.is_ascii_digit())
-                {
-                    let ep2: u32 = second_digits.parse().ok()?;
-                    return Some(format!("S{season:02}E{ep:02}-E{ep2:02}"));
-                }
+            let after_dash = rest.strip_prefix('-');
+            let second = after_dash
+                .unwrap_or(rest)
+                .strip_prefix(['e', 'E'])
+                .or(after_dash);
+            if let Some((ep2, "")) = second.and_then(split_episode_number) {
+                return Some(format!("S{season:02}E{ep:02}-E{ep2:02}"));
             }
         }
     }
@@ -717,6 +835,62 @@ mod tests {
     }
 
     #[test]
+    fn keeps_title_words_that_are_also_release_tags() {
+        for (name, title) in [
+            ("Mr. Holland's Opus (1995).mkv", "Mr. Holland's Opus (1995)"),
+            (
+                "Mr.Hollands.Opus.1995.1080p.BluRay.x264.mkv",
+                "Mr Hollands Opus (1995)",
+            ),
+            (
+                "A Proper Violence (2011) [1080p].mkv",
+                "A Proper Violence (2011)",
+            ),
+            (
+                "Show.S01E02.Magnum.Opus.720p.HDTV.mkv",
+                "Show · S01E02 · Magnum Opus",
+            ),
+            ("Inception.2010.PROPER.1080p.BluRay.mkv", "Inception (2010)"),
+            ("Inception.2010.Opus.mkv", "Inception (2010)"),
+            ("Show.S01E02.Pilot.PROPER.720p.mkv", "Show · S01E02 · Pilot"),
+            ("show.s01e02.pilot.proper.720p.mkv", "show · S01E02 · pilot"),
+            ("Show - 05 (Opus 1080p).mkv", "Show · 05"),
+            ("Show.S01E02.PROPER.mkv", "Show · S01E02"),
+            ("Show.S01E02.Pilot.PROPER.mkv", "Show · S01E02 · Pilot"),
+            ("Inception.2010.PROPER-SPARKS.mkv", "Inception (2010)"),
+            ("Show.S01E02.PROPER-LOL.mkv", "Show · S01E02"),
+            ("Inception.2010.Opus-GRP.mkv", "Inception (2010)"),
+            ("Inception.2010.WEB.Opus.x264-GRP.mkv", "Inception (2010)"),
+            ("Inception.2010.EXTENDED.Opus.1080p.mkv", "Inception (2010)"),
+            ("Show.S01E02.AMZN.Opus.1080p.mkv", "Show · S01E02"),
+            ("[Group] Show - 05 Opus 1080p.mkv", "Show · 05"),
+            ("Show - 05 Proper.mkv", "Show · 05"),
+            ("Show Season 1 Episode 2 Opus 1080p.mkv", "Show · S01E02"),
+            ("show.s01e02.pilot.proper.mkv", "show · S01E02 · pilot"),
+            ("Inception.2010.Extended.Proper.mkv", "Inception (2010)"),
+            ("Show.S01E02.Pilot.Opus.2.0.mkv", "Show · S01E02 · Pilot"),
+            ("Show.S01E02.Pilot.Opus.H.264.mkv", "Show · S01E02 · Pilot"),
+            (
+                "Show.S01E02.Pilot.WEB.Opus-GRP.mkv",
+                "Show · S01E02 · Pilot",
+            ),
+            ("Show S01E02 Pilot Opus 5.1.mkv", "Show · S01E02 · Pilot"),
+            ("Mr.Hollands.Opus.x264.mkv", "Mr Hollands Opus"),
+            ("Concert Opus 2.0.mkv", "Concert"),
+            ("Movie.Name.WEB.Opus.1080p.mkv", "Movie Name"),
+            ("Movie.Name.WEB.Opus.x264-GRP.mkv", "Movie Name"),
+            ("Inception (2010) - Opus 1080p.mkv", "Inception (2010)"),
+            ("Show - S01E02 - Opus.mkv", "Show · S01E02"),
+            ("Movie (2010) (Opus, 1080p).mkv", "Movie (2010)"),
+            ("Movie (2010) (Opus-1080p).mkv", "Movie (2010)"),
+            ("Movie (2010) (Opus 2.0).mkv", "Movie (2010)"),
+            ("Movie (2010) (1080p.x264).mkv", "Movie (2010)"),
+        ] {
+            assert_eq!(display_title(name), title, "{name}");
+        }
+    }
+
+    #[test]
     fn standardizes_anime_fansubs() {
         assert_eq!(
             display_title("[SubsPlease] Sousou no Frieren - 05 (1080p) [A1B2C3D4].mkv"),
@@ -730,6 +904,26 @@ mod tests {
             display_title("[Judas] Vinland Saga - S02E04 [1080p][HEVC x265 10bit][Eng-Subs].mkv"),
             "Vinland Saga · S02E04"
         );
+        assert_eq!(
+            display_title("[Judas] Vinland Saga - S02E04v2 [1080p].mkv"),
+            "Vinland Saga · S02E04"
+        );
+        assert_eq!(
+            display_title("Vinland.Saga.S02E04V3.Father.1080p.mkv"),
+            "Vinland Saga · S02E04 · Father"
+        );
+        assert_eq!(display_title("Show S02E04vs.mkv"), "Show S02E04vs");
+        for name in [
+            "Show - S01E01v2-E02v2 [1080p].mkv",
+            "Show - S01E01v2-E02 [1080p].mkv",
+            "Show - S01E01-E02v2.mkv",
+            "Show - S01E01v2-02v2.mkv",
+            "Show - S01E01v2E02.mkv",
+            "Show - S01E01-E02.mkv",
+        ] {
+            assert_eq!(display_title(name), "Show · S01E01-E02", "{name}");
+        }
+        assert_eq!(display_title("Show.S01E01v2-GRP.mkv"), "Show · S01E01");
     }
 
     #[test]

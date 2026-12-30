@@ -52,7 +52,17 @@ pub fn clock(seconds: f64) -> String {
 }
 
 pub fn file_name(path: &str) -> String {
-    let name = path
+    let file = path
+        .contains("://")
+        .then(|| path.split(['?', '#']).next())
+        .flatten()
+        .filter(|file| {
+            file.rsplit('/')
+                .next()
+                .is_some_and(title::has_media_extension)
+        })
+        .unwrap_or(path);
+    let name = file
         .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty())
@@ -96,6 +106,14 @@ pub fn shift_after_growth(position: f64, lengths: (f64, f64), area: (f64, f64)) 
     }
     let target = (end.max(position + before) - after).max(start);
     (target - position).min(0.0)
+}
+
+pub fn queue_tooltip(title: &str, path: &str) -> String {
+    if path.contains("://") {
+        format!("{title}\n{path}")
+    } else {
+        title.into()
+    }
 }
 
 pub fn pasted_paths(text: &str) -> Vec<String> {
@@ -385,6 +403,35 @@ mod tests {
         assert_eq!(shift_after_growth(1400.0, (1120.0, 538.0), screen), 0.0);
         assert_eq!(shift_after_growth(-300.0, (1120.0, 1120.0), screen), 0.0);
         assert_eq!(shift_after_growth(1400.0, (1000.0, 1120.0), screen), -120.0);
+    }
+
+    #[test]
+    fn a_link_is_named_by_its_file_and_not_by_its_query() {
+        for (link, name) in [
+            ("https://host/a/Film.mkv?token=x/y", "Film.mkv"),
+            ("https://host/Film%20One.mp4#t=10", "Film One.mp4"),
+            ("https://host/watch?v=abc", "watch?v=abc"),
+            ("https://host/?file=Film.mkv", "?file=Film.mkv"),
+            ("https://host/Film.mkv", "Film.mkv"),
+            (r"C:\Films\What #1.mkv", "What #1.mkv"),
+            ("https://host/", "https://host/"),
+        ] {
+            assert_eq!(file_name(link), name, "{link}");
+        }
+    }
+
+    #[test]
+    fn links_with_the_same_file_name_have_different_tooltips() {
+        let tooltip = |path| queue_tooltip(&display_title(&file_name(path)), path);
+        assert_eq!(
+            tooltip("https://host/master.m3u8?id=1"),
+            "master\nhttps://host/master.m3u8?id=1"
+        );
+        assert_ne!(
+            tooltip("https://host/master.m3u8?id=1"),
+            tooltip("https://host/master.m3u8?id=2")
+        );
+        assert_eq!(tooltip(r"C:\Films\Film.mkv"), "Film");
     }
 
     #[test]
