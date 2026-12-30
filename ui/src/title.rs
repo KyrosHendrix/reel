@@ -92,7 +92,6 @@ const TECH_TOKENS: &[&str] = &[
     "flac",
     "lpcm",
     "mp3",
-    "opus",
     "vorbis",
     "5.1",
     "7.1",
@@ -110,7 +109,6 @@ const TECH_TOKENS: &[&str] = &[
     "multisub",
     "repack",
     "repack2",
-    "proper",
     "rerip",
     "readnfo",
     "dirfix",
@@ -123,6 +121,8 @@ const TECH_TOKENS: &[&str] = &[
     "ettv",
     "eztv",
 ];
+
+const TITLE_WORD_TOKENS: &[&str] = &["opus", "proper"];
 
 const CONTEXT_RELEASE_TOKENS: &[&str] = &[
     "web",
@@ -144,6 +144,7 @@ const CONTEXT_RELEASE_TOKENS: &[&str] = &[
     "multi",
     "audio",
     "internal",
+    "proper",
     "hybrid",
     "extended",
     "unrated",
@@ -281,6 +282,7 @@ fn is_paren_noise(inner: &str) -> bool {
         && parts.iter().all(|part| {
             is_unambiguous_tech_token(part)
                 || is_context_release_token(part)
+                || TITLE_WORD_TOKENS.contains(&part.to_ascii_lowercase().as_str())
                 || is_crc_hex(part)
                 || part.chars().all(|c| matches!(c, '-' | '+' | '/'))
         })
@@ -371,7 +373,10 @@ fn find_tech_cutoff(tokens: &[&str]) -> usize {
     let mut cutoff = None;
     for i in 1..tokens.len() {
         let is_pair_tech = i + 1 < tokens.len() && is_tech_pair(tokens[i], tokens[i + 1]);
-        if is_unambiguous_tech_token(tokens[i]) || is_pair_tech {
+        if is_unambiguous_tech_token(tokens[i])
+            || is_pair_tech
+            || is_tag_and_not_title_word(tokens[i - 1], tokens[i])
+        {
             cutoff = Some(i);
             break;
         }
@@ -383,6 +388,13 @@ fn find_tech_cutoff(tokens: &[&str]) -> usize {
         cutoff -= 1;
     }
     cutoff
+}
+
+fn is_tag_and_not_title_word(previous: &str, token: &str) -> bool {
+    TITLE_WORD_TOKENS.contains(&token.to_ascii_lowercase().as_str())
+        && (token == "PROPER"
+            || unwrap_year(previous).is_some()
+            || parse_season_episode_token(previous).is_some())
 }
 
 fn is_tech_pair(first: &str, second: &str) -> bool {
@@ -714,6 +726,34 @@ mod tests {
             display_title("The Matrix (1999) [1080p BluRay x265].mkv"),
             "The Matrix (1999)"
         );
+    }
+
+    #[test]
+    fn keeps_title_words_that_are_also_release_tags() {
+        for (name, title) in [
+            ("Mr. Holland's Opus (1995).mkv", "Mr. Holland's Opus (1995)"),
+            (
+                "Mr.Hollands.Opus.1995.1080p.BluRay.x264.mkv",
+                "Mr Hollands Opus (1995)",
+            ),
+            (
+                "A Proper Violence (2011) [1080p].mkv",
+                "A Proper Violence (2011)",
+            ),
+            (
+                "Show.S01E02.Magnum.Opus.720p.HDTV.mkv",
+                "Show · S01E02 · Magnum Opus",
+            ),
+            ("Inception.2010.PROPER.1080p.BluRay.mkv", "Inception (2010)"),
+            ("Inception.2010.Opus.mkv", "Inception (2010)"),
+            ("Show.S01E02.Pilot.PROPER.720p.mkv", "Show · S01E02 · Pilot"),
+            ("show.s01e02.pilot.proper.720p.mkv", "show · S01E02 · pilot"),
+            ("Show - 05 (Opus 1080p).mkv", "Show · 05"),
+            ("Show.S01E02.PROPER.mkv", "Show · S01E02"),
+            ("Show.S01E02.Pilot.PROPER.mkv", "Show · S01E02 · Pilot"),
+        ] {
+            assert_eq!(display_title(name), title, "{name}");
+        }
     }
 
     #[test]
