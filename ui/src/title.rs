@@ -124,6 +124,10 @@ const TECH_TOKENS: &[&str] = &[
 
 const TITLE_WORD_TOKENS: &[&str] = &["opus", "proper"];
 
+const SOURCE_TOKENS: &[&str] = &[
+    "web", "dl", "amzn", "nf", "dsnp", "hmax", "atvp", "hulu", "pcok", "pmtp", "hidive",
+];
+
 const CHANNEL_COUNTS: &[&str] = &["1.0", "2.0", "2.1", "5.1", "7.1"];
 
 const VIDEO_CODECS: &[&str] = &[
@@ -425,7 +429,14 @@ fn is_tag_and_not_title_word(tokens: &[&str], index: usize) -> bool {
         let follows_tag = before
             .last()
             .is_some_and(|token| is_context_release_token(token));
+        let follows_source = before.last().is_some_and(|token| {
+            let token = trim_punctuation(token);
+            SOURCE_TOKENS
+                .iter()
+                .any(|source| token.eq_ignore_ascii_case(source))
+        });
         starts_with_channel_count(after)
+            || (follows_source && before.len() > 1)
             || ((follows_tag || starts_with_video_codec(after)) && follows_year_or_episode())
     }
 }
@@ -855,6 +866,8 @@ mod tests {
             ("Show S01E02 Pilot Opus 5.1.mkv", "Show · S01E02 · Pilot"),
             ("Mr.Hollands.Opus.x264.mkv", "Mr Hollands Opus"),
             ("Concert Opus 2.0.mkv", "Concert"),
+            ("Movie.Name.WEB.Opus.1080p.mkv", "Movie Name"),
+            ("Movie.Name.WEB.Opus.x264-GRP.mkv", "Movie Name"),
             ("Inception (2010) - Opus 1080p.mkv", "Inception (2010)"),
             ("Show - S01E02 - Opus.mkv", "Show · S01E02"),
             ("Movie (2010) (Opus, 1080p).mkv", "Movie (2010)"),
