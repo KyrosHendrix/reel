@@ -314,6 +314,9 @@ fn strip_trailing_release_group(tokens: &mut Vec<&str>, dot_separated: bool) {
     let Some(&last) = tokens.last() else {
         return;
     };
+    if parse_season_episode_token(last).is_some() {
+        return;
+    }
     if let Some((head, tail)) = last.rsplit_once('-') {
         if !head.is_empty() && !tail.is_empty() {
             let after_year_or_ep = (tokens.len() >= 2
@@ -488,6 +491,25 @@ fn trim_edge_separators<'a>(mut tokens: &'a [&'a str]) -> &'a [&'a str] {
     tokens
 }
 
+fn split_episode_number(text: &str) -> Option<(u32, &str)> {
+    let (digits, rest) = split_leading_digits(text);
+    if !(1..=3).contains(&digits.len()) {
+        return None;
+    }
+    let after_revision = rest.strip_prefix(['v', 'V']).and_then(|revision| {
+        let (digits, rest) = split_leading_digits(revision);
+        (1..=2).contains(&digits.len()).then_some(rest)
+    });
+    Some((digits.parse().ok()?, after_revision.unwrap_or(rest)))
+}
+
+fn split_leading_digits(text: &str) -> (&str, &str) {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    text.split_at(end)
+}
+
 fn parse_season_episode_token(token: &str) -> Option<String> {
     let bytes = token.as_bytes();
     if bytes.len() >= 4 && bytes[0].eq_ignore_ascii_case(&b's') {
@@ -500,36 +522,18 @@ fn parse_season_episode_token(token: &str) -> Option<String> {
             && i < bytes.len()
             && bytes[i].eq_ignore_ascii_case(&b'e')
         {
-            let ep_start = i + 1;
-            let mut j = ep_start;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let ep_digits = &token[ep_start..j];
-            if !(1..=3).contains(&ep_digits.len()) {
-                return None;
-            }
             let season: u32 = season_digits.parse().ok()?;
-            let ep: u32 = ep_digits.parse().ok()?;
-            let rest = &token[j..];
-            let revision = rest.strip_prefix(['v', 'V']).filter(|digits| {
-                (1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
-            });
-            if rest.is_empty() || revision.is_some() {
+            let (ep, rest) = split_episode_number(&token[i + 1..])?;
+            if rest.is_empty() {
                 return Some(format!("S{season:02}E{ep:02}"));
             }
-            let rest_trimmed = rest.strip_prefix('-').unwrap_or(rest);
-            let second_digits = rest_trimmed
-                .strip_prefix('e')
-                .or_else(|| rest_trimmed.strip_prefix('E'))
-                .or_else(|| rest.starts_with('-').then_some(rest_trimmed));
-            if let Some(second_digits) = second_digits {
-                if (1..=3).contains(&second_digits.len())
-                    && second_digits.bytes().all(|b| b.is_ascii_digit())
-                {
-                    let ep2: u32 = second_digits.parse().ok()?;
-                    return Some(format!("S{season:02}E{ep:02}-E{ep2:02}"));
-                }
+            let after_dash = rest.strip_prefix('-');
+            let second = after_dash
+                .unwrap_or(rest)
+                .strip_prefix(['e', 'E'])
+                .or(after_dash);
+            if let Some((ep2, "")) = second.and_then(split_episode_number) {
+                return Some(format!("S{season:02}E{ep:02}-E{ep2:02}"));
             }
         }
     }
@@ -742,6 +746,17 @@ mod tests {
             "Vinland Saga · S02E04 · Father"
         );
         assert_eq!(display_title("Show S02E04vs.mkv"), "Show S02E04vs");
+        for name in [
+            "Show - S01E01v2-E02v2 [1080p].mkv",
+            "Show - S01E01v2-E02 [1080p].mkv",
+            "Show - S01E01-E02v2.mkv",
+            "Show - S01E01v2-02v2.mkv",
+            "Show - S01E01v2E02.mkv",
+            "Show - S01E01-E02.mkv",
+        ] {
+            assert_eq!(display_title(name), "Show · S01E01-E02", "{name}");
+        }
+        assert_eq!(display_title("Show.S01E01v2-GRP.mkv"), "Show · S01E01");
     }
 
     #[test]
