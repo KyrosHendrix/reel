@@ -206,7 +206,7 @@ impl App {
                 if self.fitted.as_ref() != Some(path) {
                     self.fitted = Some(path.clone());
                     let path = path.clone();
-                    let aspect = params.dw / params.dh;
+                    let aspect = params.aspect();
                     let link = ctx.link().clone();
                     spawn_local(async move {
                         let result = async {

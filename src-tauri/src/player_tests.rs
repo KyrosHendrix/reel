@@ -592,6 +592,20 @@ fn malformed_mpv_properties_are_normalized_at_the_boundary() {
 }
 
 #[test]
+fn a_video_recorded_on_its_side_has_an_upright_aspect() {
+    let mut state = PlayerState::default();
+    for (rotate, aspect) in [(0, 2.0), (90, 0.5), (180, 2.0), (270, 0.5)] {
+        state.apply(
+            "video-params",
+            json!({"dw": 320, "dh": 160, "rotate": rotate}),
+        );
+        assert_eq!(state.video_params.as_ref().unwrap().aspect(), aspect);
+    }
+    state.apply("video-params", json!({"dw": 320, "dh": 160}));
+    assert_eq!(state.video_params.unwrap().aspect(), 2.0);
+}
+
+#[test]
 fn repeat_cycles_off_all_one_off() {
     let mut p = player();
     for (file, playlist) in [("no", "inf"), ("inf", "no"), ("no", "no")] {

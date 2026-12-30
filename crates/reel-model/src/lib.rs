@@ -129,6 +129,18 @@ pub struct QueueEntry {
 pub struct VideoParams {
     pub dw: f64,
     pub dh: f64,
+    #[serde(default)]
+    pub rotate: i64,
+}
+
+impl VideoParams {
+    pub fn aspect(&self) -> f64 {
+        if self.rotate.rem_euclid(180) == 90 {
+            self.dh / self.dw
+        } else {
+            self.dw / self.dh
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
