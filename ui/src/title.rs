@@ -422,8 +422,11 @@ fn is_tag_and_not_title_word(tokens: &[&str], index: usize) -> bool {
         trim_punctuation(tokens[index]).starts_with("PROPER")
             || (after.is_empty() && follows_year_or_episode())
     } else {
+        let follows_tag = before
+            .last()
+            .is_some_and(|token| is_context_release_token(token));
         starts_with_channel_count(after)
-            || (starts_with_video_codec(after) && follows_year_or_episode())
+            || ((follows_tag || starts_with_video_codec(after)) && follows_year_or_episode())
     }
 }
 
@@ -845,6 +848,10 @@ mod tests {
             ("Inception.2010.Extended.Proper.mkv", "Inception (2010)"),
             ("Show.S01E02.Pilot.Opus.2.0.mkv", "Show · S01E02 · Pilot"),
             ("Show.S01E02.Pilot.Opus.H.264.mkv", "Show · S01E02 · Pilot"),
+            (
+                "Show.S01E02.Pilot.WEB.Opus-GRP.mkv",
+                "Show · S01E02 · Pilot",
+            ),
             ("Show S01E02 Pilot Opus 5.1.mkv", "Show · S01E02 · Pilot"),
             ("Mr.Hollands.Opus.x264.mkv", "Mr Hollands Opus"),
             ("Concert Opus 2.0.mkv", "Concert"),
