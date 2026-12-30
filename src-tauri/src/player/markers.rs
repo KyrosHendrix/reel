@@ -4,12 +4,12 @@ use reel_model::{IntroRange, NoIntroReason};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const RATE: usize = 8000;
@@ -373,7 +373,7 @@ impl Prints {
         if self.failed.contains(&(key.clone(), tail)) {
             return Err(format!("Could not decode again {}", media.display()));
         }
-        let print = decode(mpv, media, tail, cancelled)?;
+        let print = decode(mpv, media, tail, 1, cancelled)?;
         Ok(self.keep(key, tail, print))
     }
 
@@ -384,12 +384,16 @@ impl Prints {
             .filter(|(key, _, tail)| self.recall(key, *tail).is_none())
             .collect();
         let stop = AtomicBool::new(false);
+        let parallel = missing.len() as u32;
         let decoded: Vec<_> = std::thread::scope(|scope| {
             let decoders: Vec<_> = missing
                 .iter()
                 .map(|&(_, media, tail)| {
                     let stop = &stop;
-                    scope.spawn(move || decode(mpv, media, tail, &|| stop.load(Ordering::Relaxed)))
+                    scope.spawn(move || {
+                        let cancelled = || stop.load(Ordering::Relaxed);
+                        decode(mpv, media, tail, parallel, &cancelled)
+                    })
                 })
                 .collect();
             while decoders.iter().any(|decoder| !decoder.is_finished()) {
@@ -416,20 +420,62 @@ impl Prints {
     }
 }
 
-fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+fn read_all(
+    pipe: Option<impl Read + Send + 'static>,
+    received: Arc<AtomicUsize>,
+) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+        let Some(mut pipe) = pipe else {
+            return bytes;
+        };
+        let mut chunk = vec![0; 1 << 16];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => return bytes,
+                Ok(count) => {
+                    bytes.extend_from_slice(&chunk[..count]);
+                    received.fetch_add(count, Ordering::Relaxed);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return bytes,
+            }
         }
-        bytes
     })
+}
+
+struct DecodeLimit {
+    started: Instant,
+    progressed: Instant,
+    received: usize,
+    parallel: u32,
+}
+
+impl DecodeLimit {
+    fn new(started: Instant, parallel: u32) -> Self {
+        Self {
+            started,
+            progressed: started,
+            received: 0,
+            parallel,
+        }
+    }
+
+    fn reached(&mut self, received: usize, now: Instant) -> bool {
+        if received != self.received {
+            self.received = received;
+            self.progressed = now;
+        }
+        now - self.progressed >= DECODE_TIMEOUT
+            || now - self.started >= DECODE_TIMEOUT * self.parallel
+    }
 }
 
 fn decode(
     mpv: &Path,
     media: &Path,
     tail: bool,
+    parallel: u32,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Print, String> {
     let mut command = Command::new(mpv);
@@ -467,14 +513,15 @@ fn decode(
     }
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     crate::job::kill_with_reel(&child);
-    let output = read_all(child.stdout.take());
-    let errors = read_all(child.stderr.take());
-    let deadline = Instant::now() + DECODE_TIMEOUT;
+    let received = Arc::new(AtomicUsize::new(0));
+    let output = read_all(child.stdout.take(), received.clone());
+    let errors = read_all(child.stderr.take(), Arc::default());
+    let mut limit = DecodeLimit::new(Instant::now(), parallel);
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             break status;
         }
-        if cancelled() || Instant::now() >= deadline {
+        if cancelled() || limit.reached(received.load(Ordering::Relaxed), Instant::now()) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("Stopped decoding {}", media.display()));
@@ -1376,6 +1423,23 @@ mod tests {
         assert_intro(&early.borrow()[0], 25.0);
         assert_intro(&result, 25.0);
         assert!(!shelf.root.join("markers.json").exists());
+    }
+
+    #[test]
+    fn parallel_decoders_share_more_time_but_a_stalled_one_stops() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut alone = DecodeLimit::new(start, 1);
+        assert!(!alone.reached(10, after(89)));
+        assert!(alone.reached(20, after(90)));
+        let mut slow = DecodeLimit::new(start, 3);
+        assert!(!slow.reached(10, after(80)));
+        assert!(!slow.reached(20, after(160)));
+        assert!(!slow.reached(30, after(240)));
+        assert!(slow.reached(40, after(270)));
+        let mut stalled = DecodeLimit::new(start, 3);
+        assert!(!stalled.reached(0, after(89)));
+        assert!(stalled.reached(0, after(90)));
     }
 
     #[test]
