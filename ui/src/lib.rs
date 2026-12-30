@@ -73,6 +73,14 @@ pub fn file_name(path: &str) -> String {
         .unwrap_or_else(|_| name.into())
 }
 
+pub fn queue_tooltip(title: &str, path: &str) -> String {
+    if path.contains("://") {
+        format!("{title}\n{path}")
+    } else {
+        title.into()
+    }
+}
+
 pub fn pasted_paths(text: &str) -> Vec<String> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
@@ -335,6 +343,20 @@ mod tests {
         ] {
             assert_eq!(file_name(link), name, "{link}");
         }
+    }
+
+    #[test]
+    fn links_with_the_same_file_name_have_different_tooltips() {
+        let tooltip = |path| queue_tooltip(&display_title(&file_name(path)), path);
+        assert_eq!(
+            tooltip("https://host/master.m3u8?id=1"),
+            "master\nhttps://host/master.m3u8?id=1"
+        );
+        assert_ne!(
+            tooltip("https://host/master.m3u8?id=1"),
+            tooltip("https://host/master.m3u8?id=2")
+        );
+        assert_eq!(tooltip(r"C:\Films\Film.mkv"), "Film");
     }
 
     #[test]

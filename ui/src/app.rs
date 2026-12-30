@@ -14,9 +14,9 @@ use reel_model::{
 };
 use reel_ui::{
     accept_revision, active_skip_with_markers, browser_command, clock, display_title, file_name,
-    intro_from_current_chapter, no_intro_note, pasted_paths, record_progress, repeat_label,
-    repeats_while_held, replaces_preview, shortcut, Markers, PointerWake, Shortcut, SkipTarget,
-    WheelVolume,
+    intro_from_current_chapter, no_intro_note, pasted_paths, queue_tooltip, record_progress,
+    repeat_label, repeats_while_held, replaces_preview, shortcut, Markers, PointerWake, Shortcut,
+    SkipTarget, WheelVolume,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1257,7 +1257,7 @@ fn queue_row(props: &QueueRowProps) -> Html {
     };
     html! {
         <li data-queue-id={id.to_string()} aria-current={entry.current.filter(|v| *v).map(|_| "true")}>
-            <button class="queue-title" title={title.clone()} onclick={on_action.reform(move |_| Action::SelectQueue { id })}>{&title}</button>
+            <button class="queue-title" title={queue_tooltip(&title, &entry.filename)} onclick={on_action.reform(move |_| Action::SelectQueue { id })}>{&title}</button>
             <IconButton label={format!("Move {title} up")} icon="up" disabled={index == 0} onclick={move_entry(props.previous)}/>
             <IconButton label={format!("Move {title} down")} icon="down" disabled={props.last} onclick={move_entry(props.after_next)}/>
             <IconButton label={format!("Remove {title} from queue")} icon="x" onclick={on_action.reform(move |_| Action::RemoveQueue { id })}/>
