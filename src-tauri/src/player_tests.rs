@@ -7,7 +7,29 @@ struct RecordingMpv {
     properties: HashMap<String, Value>,
     unavailable: Vec<&'static str>,
     lists: Vec<String>,
+    reads: Vec<String>,
     fail: Option<String>,
+}
+impl RecordingMpv {
+    fn property(&mut self, name: &str) -> Value {
+        self.reads.push(name.into());
+        let entries = self.properties.get("playlist").and_then(Value::as_array);
+        let position = |entries: &Vec<Value>| {
+            let current = entries.iter().position(|entry| entry["current"] == true);
+            json!(current.map_or(-1, |index| index as i64))
+        };
+        let derived = match name {
+            "playlist-current-pos" => entries.map(position),
+            "playlist-count" => entries.map(|entries| json!(entries.len())),
+            _ => name
+                .strip_prefix("playlist/")
+                .and_then(|rest| rest.strip_suffix("/id")?.parse::<usize>().ok())
+                .and_then(|index| Some(entries?.get(index)?["id"].clone())),
+        };
+        derived
+            .or_else(|| self.properties.get(name).cloned())
+            .unwrap_or(Value::Null)
+    }
 }
 impl Transport for RecordingMpv {
     fn request(&mut self, command: Value) -> Result<Value, String> {
@@ -22,11 +44,7 @@ impl Transport for RecordingMpv {
             if self.unavailable.iter().any(|name| command[1] == *name) {
                 return Err("property unavailable".into());
             }
-            return Ok(self
-                .properties
-                .get(command[1].as_str().unwrap())
-                .cloned()
-                .unwrap_or(Value::Null));
+            return Ok(self.property(command[1].as_str().unwrap()));
         }
         self.commands.push(command.clone());
         if command[0] == "set_property" {
@@ -592,6 +610,31 @@ fn malformed_mpv_properties_are_normalized_at_the_boundary() {
 }
 
 #[test]
+fn a_video_recorded_on_its_side_has_an_upright_aspect() {
+    let mut state = PlayerState::default();
+    assert_eq!(state.recorded_aspect(), None);
+    for (rotate, chosen, aspect) in [
+        (0, 0, 2.0),
+        (90, 0, 0.5),
+        (180, 0, 2.0),
+        (270, 0, 0.5),
+        (90, 90, 2.0),
+        (0, 90, 0.5),
+        (0, 270, 0.5),
+    ] {
+        state.apply("video-rotate", json!(chosen));
+        state.apply(
+            "video-params",
+            json!({"dw": 320, "dh": 160, "rotate": rotate}),
+        );
+        assert_eq!(state.recorded_aspect(), Some(aspect), "{rotate} {chosen}");
+    }
+    state.apply("video-rotate", json!(0));
+    state.apply("video-params", json!({"dw": 320, "dh": 160}));
+    assert_eq!(state.recorded_aspect(), Some(2.0));
+}
+
+#[test]
 fn repeat_cycles_off_all_one_off() {
     let mut p = player();
     for (file, playlist) in [("no", "inf"), ("inf", "no"), ("no", "no")] {
@@ -744,6 +787,24 @@ fn unavailable_playback_timing_keeps_the_existing_resume_point() {
             "delete-watch-later-config"
         ));
     }
+}
+
+#[test]
+fn next_and_early_seeks_do_not_read_the_whole_queue() {
+    let mut p = player();
+    p.state.idle_active = false;
+    set_queue(&mut p, 0, 3);
+    p.dispatch(Action::Next).unwrap();
+    assert!(has_command(&p.transport.commands, "playlist-next"));
+    p.transport.fail = Some("seek".into());
+    p.dispatch(Action::SeekBy { delta: 5.0 }).unwrap();
+    assert!(p.early_seeks.is_some());
+    assert!(!p.transport.reads.iter().any(|name| name == "playlist"));
+
+    p.transport.commands.clear();
+    set_queue(&mut p, 2, 3);
+    p.dispatch(Action::Next).unwrap();
+    assert!(!has_command(&p.transport.commands, "playlist-next"));
 }
 
 #[test]

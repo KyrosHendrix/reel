@@ -338,15 +338,18 @@ impl<T: Transport> Player<T> {
         }
     }
 
-    fn current_entry(&mut self) -> Option<i64> {
-        let playlist = self
+    fn current_index(&mut self) -> Result<Option<u64>, String> {
+        let index = self
             .transport
-            .request(json!(["get_property", "playlist"]))
-            .ok()?;
-        playlist
-            .as_array()?
-            .iter()
-            .find(|entry| entry["current"] == true)?["id"]
+            .request(json!(["get_property", "playlist-current-pos"]))?;
+        Ok(index.as_u64())
+    }
+
+    fn current_entry(&mut self) -> Option<i64> {
+        let index = self.current_index().ok()??;
+        self.transport
+            .request(json!(["get_property", format!("playlist/{index}/id")]))
+            .ok()?
             .as_i64()
     }
 
@@ -432,13 +435,13 @@ impl<T: Transport> Player<T> {
     }
 
     fn on_last_queue_entry(&mut self) -> Result<bool, String> {
-        let playlist = self
+        let Some(index) = self.current_index()? else {
+            return Ok(false);
+        };
+        let count = self
             .transport
-            .request(json!(["get_property", "playlist"]))?;
-        Ok(playlist
-            .as_array()
-            .and_then(|entries| entries.last())
-            .is_some_and(|entry| entry["current"] == true))
+            .request(json!(["get_property", "playlist-count"]))?;
+        Ok(count.as_u64() == Some(index + 1))
     }
 
     fn queue_entry(&mut self, id: i64) -> Result<Option<(usize, bool)>, String> {
