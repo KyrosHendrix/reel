@@ -14,9 +14,9 @@ use reel_model::{
 };
 use reel_ui::{
     accept_revision, active_skip_with_markers, browser_command, clock, display_title, file_name,
-    intro_from_current_chapter, no_intro_note, pasted_paths, record_progress, repeat_label,
-    repeats_while_held, replaces_preview, shortcut, Markers, PointerWake, Shortcut, SkipTarget,
-    WheelVolume,
+    intro_from_current_chapter, no_intro_note, pasted_paths, queue_tooltip, record_progress,
+    repeat_label, repeats_while_held, replaces_preview, shift_after_growth, shortcut, Markers,
+    PointerWake, Shortcut, SkipTarget, WheelVolume, WindowFit,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -81,7 +81,7 @@ pub enum Msg {
     Pin,
     Window(&'static str),
     WindowState(bool, bool),
-    Fit(String),
+    Fit(Option<WindowFit>),
     Scrub(f64, bool),
     SurfaceDown(PointerEvent),
     SurfaceMove(PointerEvent),
@@ -122,6 +122,8 @@ pub struct App {
     scrub: Option<f64>,
     scrub_request: Option<u64>,
     fitted: Option<String>,
+    fitting: bool,
+    window_fit: Option<WindowFit>,
     margin: f64,
     controls_margin: Option<f64>,
     resize_observer: web_sys::ResizeObserver,
@@ -141,6 +143,75 @@ fn within(element: Option<&Element>, selector: &str) -> bool {
 }
 fn now() -> f64 {
     js_sys::Date::now()
+}
+
+#[derive(Deserialize)]
+struct Size {
+    width: f64,
+    height: f64,
+}
+
+#[derive(Deserialize)]
+struct Area {
+    position: Position,
+    size: Size,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Monitor {
+    work_area: Area,
+}
+
+async fn fit_window(last: Option<WindowFit>, aspect: f64) -> Result<Option<WindowFit>, String> {
+    if bridge::window::<bool>("isMaximized", json!([])).await? {
+        return Ok(None);
+    }
+    let screen = window()
+        .screen()
+        .map_err(|_| "Could not read monitor size".to_string())?;
+    let max = (
+        f64::from(screen.avail_width().unwrap_or(1920)) * 0.92,
+        f64::from(screen.avail_height().unwrap_or(1080)) * 0.92,
+    );
+    let monitor: Option<Monitor> = bridge::window("currentMonitor", json!([])).await?;
+    let before: Size = bridge::window("innerSize", json!([])).await?;
+    let current_width = before.width / window().device_pixel_ratio();
+    let fit = WindowFit::new(last, current_width, aspect, max);
+    bridge::window::<()>(
+        "setSize",
+        json!([{ "width": fit.width, "height": fit.height }]),
+    )
+    .await?;
+    if let Some(Monitor { work_area }) = monitor {
+        keep_on_screen(work_area, before).await?;
+    }
+    Ok(Some(fit))
+}
+
+async fn keep_on_screen(work_area: Area, before: Size) -> Result<(), String> {
+    let after: Size = bridge::window("innerSize", json!([])).await?;
+    let visible: Position = bridge::window("innerPosition", json!([])).await?;
+    let Area { position, size } = work_area;
+    let x = shift_after_growth(
+        visible.x,
+        (before.width, after.width),
+        (position.x, size.width),
+    );
+    let y = shift_after_growth(
+        visible.y,
+        (before.height, after.height),
+        (position.y, size.height),
+    );
+    if (x, y) != (0.0, 0.0) {
+        let outer: Position = bridge::window("outerPosition", json!([])).await?;
+        bridge::window::<()>(
+            "setPosition",
+            json!([{ "x": outer.x + x, "y": outer.y + y }]),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 impl App {
@@ -199,56 +270,29 @@ impl App {
             document().set_title(&title);
             Self::window_request(ctx, "setTitle", json!([title]));
         }
-        if !self.fullscreen {
-            if let (Some(path), Some(params)) =
-                (&self.view.state.path, &self.view.state.video_params)
-            {
-                if self.fitted.as_ref() != Some(path) {
-                    self.fitted = Some(path.clone());
-                    let path = path.clone();
-                    let aspect = params.dw / params.dh;
-                    let link = ctx.link().clone();
-                    spawn_local(async move {
-                        let result = async {
-                            if bridge::window::<bool>("isMaximized", json!([])).await? {
-                                return Ok(());
-                            }
-                            let screen = window()
-                                .screen()
-                                .map_err(|_| "Could not read monitor size".to_string())?;
-                            let max_width = f64::from(screen.avail_width().unwrap_or(1920)) * 0.92;
-                            let max_height =
-                                f64::from(screen.avail_height().unwrap_or(1080)) * 0.92;
-                            let mut width = window()
-                                .inner_width()
-                                .ok()
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(1120.0)
-                                .max(640.0)
-                                .min(max_width);
-                            let mut height = width / aspect;
-                            if height > max_height {
-                                height = max_height;
-                                width = height * aspect;
-                            }
-                            bridge::window::<()>(
-                                "setSize",
-                                json!([{ "width": width.round(), "height": height.round() }]),
-                            )
-                            .await
-                        }
-                        .await;
-                        if let Err(error) = result {
-                            link.send_message(Msg::Notice(format!(
-                                "Could not fit the window: {error}"
-                            )));
-                        }
-                        link.send_message(Msg::Fit(path));
-                    });
-                }
-            }
-        }
+        self.fit(ctx);
         true
+    }
+
+    fn fit(&mut self, ctx: &Context<Self>) {
+        let state = &self.view.state;
+        let (Some(path), Some(aspect)) = (&state.path, state.recorded_aspect()) else {
+            return;
+        };
+        if self.fullscreen || self.fitting || self.fitted.as_ref() == Some(path) {
+            return;
+        }
+        self.fitted = Some(path.clone());
+        self.fitting = true;
+        let last = self.window_fit;
+        let link = ctx.link().clone();
+        spawn_local(async move {
+            let fit = fit_window(last, aspect).await.unwrap_or_else(|error| {
+                link.send_message(Msg::Notice(format!("Could not fit the window: {error}")));
+                None
+            });
+            link.send_message(Msg::Fit(fit));
+        });
     }
 
     fn wake(&mut self) -> bool {
@@ -632,6 +676,8 @@ impl Component for App {
             scrub: None,
             scrub_request: None,
             fitted: None,
+            fitting: false,
+            window_fit: None,
             margin: -1.0,
             controls_margin: None,
             resize_observer: {
@@ -853,10 +899,11 @@ impl Component for App {
                 }
                 self.wake();
             }
-            Msg::Fit(path) => {
-                if self.view.state.path.as_ref() != Some(&path) {
-                    self.fitted = None;
-                }
+            Msg::Fit(fit) => {
+                self.window_fit = fit.or(self.window_fit);
+                self.fitting = false;
+                self.fit(ctx);
+                return false;
             }
             Msg::Scrub(value, exact) => {
                 if self.view.state.duration > 0.0 {
@@ -1257,7 +1304,7 @@ fn queue_row(props: &QueueRowProps) -> Html {
     };
     html! {
         <li data-queue-id={id.to_string()} aria-current={entry.current.filter(|v| *v).map(|_| "true")}>
-            <button class="queue-title" title={title.clone()} onclick={on_action.reform(move |_| Action::SelectQueue { id })}>{&title}</button>
+            <button class="queue-title" title={queue_tooltip(&title, &entry.filename)} onclick={on_action.reform(move |_| Action::SelectQueue { id })}>{&title}</button>
             <IconButton label={format!("Move {title} up")} icon="up" disabled={index == 0} onclick={move_entry(props.previous)}/>
             <IconButton label={format!("Move {title} down")} icon="down" disabled={props.last} onclick={move_entry(props.after_next)}/>
             <IconButton label={format!("Remove {title} from queue")} icon="x" onclick={on_action.reform(move |_| Action::RemoveQueue { id })}/>
