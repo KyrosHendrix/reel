@@ -52,7 +52,17 @@ pub fn clock(seconds: f64) -> String {
 }
 
 pub fn file_name(path: &str) -> String {
-    let name = path
+    let file = path
+        .contains("://")
+        .then(|| path.split(['?', '#']).next())
+        .flatten()
+        .filter(|file| {
+            file.rsplit('/')
+                .next()
+                .is_some_and(title::has_media_extension)
+        })
+        .unwrap_or(path);
+    let name = file
         .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty())
@@ -310,6 +320,21 @@ mod tests {
         assert_eq!(file_name(r"C:\Films\A%20B.mkv"), "A B.mkv");
         assert_eq!(file_name("https://host/a%FF.mkv"), "a%FF.mkv");
         assert_eq!(repeat_label(&json!("no"), &json!("inf")), "Repeat all");
+    }
+
+    #[test]
+    fn a_link_is_named_by_its_file_and_not_by_its_query() {
+        for (link, name) in [
+            ("https://host/a/Film.mkv?token=x/y", "Film.mkv"),
+            ("https://host/Film%20One.mp4#t=10", "Film One.mp4"),
+            ("https://host/watch?v=abc", "watch?v=abc"),
+            ("https://host/?file=Film.mkv", "?file=Film.mkv"),
+            ("https://host/Film.mkv", "Film.mkv"),
+            (r"C:\Films\What #1.mkv", "What #1.mkv"),
+            ("https://host/", "https://host/"),
+        ] {
+            assert_eq!(file_name(link), name, "{link}");
+        }
     }
 
     #[test]

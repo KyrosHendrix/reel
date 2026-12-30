@@ -205,6 +205,10 @@ pub fn display_title(raw: &str) -> String {
     }
 }
 
+pub(crate) fn has_media_extension(name: &str) -> bool {
+    strip_media_extension(name).len() < name.len()
+}
+
 fn strip_media_extension(name: &str) -> &str {
     if let Some((stem, ext)) = name.rsplit_once('.') {
         if !stem.is_empty()
