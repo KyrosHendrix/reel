@@ -1434,9 +1434,44 @@ fn pausing_sends_one_command_that_toggles_the_live_value() {
     p.state.pause = true;
     p.dispatch(Action::TogglePause).unwrap();
     assert!(p.view().state.pause);
+    p.transport.properties.insert("pause".into(), json!(false));
+    p.state.pause = false;
     p.transport.fail = Some("cycle".into());
     assert!(p.dispatch(Action::TogglePause).is_err());
-    assert!(p.view().state.pause);
+    assert!(!p.view().state.pause);
+}
+
+#[test]
+fn playing_from_a_pause_uses_the_live_position_and_duration() {
+    for (position, duration, starts_over) in [
+        (Some(3600.0), Some(3600.0), true),
+        (Some(1800.0), Some(3600.0), false),
+        (Some(1800.0), Some(3000.0), false),
+        (Some(1800.0), None, false),
+        (None, Some(3600.0), false),
+    ] {
+        let mut p = player();
+        p.state.idle_active = false;
+        set_position(&mut p, 600.0, 1440.0);
+        p.state.pause = true;
+        let properties = &mut p.transport.properties;
+        properties.insert("pause".into(), json!(true));
+        for (name, value) in [("time-pos", position), ("duration", duration)] {
+            match value {
+                Some(value) => {
+                    properties.insert(name.into(), json!(value));
+                }
+                None => p.transport.unavailable.push(name),
+            }
+        }
+        p.dispatch(Action::TogglePause).unwrap();
+        let mut expected = vec![json!(["set_property", "pause", false])];
+        if starts_over {
+            expected.insert(0, json!(["seek", 0, "absolute"]));
+        }
+        assert_eq!(p.transport.commands, expected);
+        assert!(!p.view().state.pause);
+    }
 }
 
 #[test]
