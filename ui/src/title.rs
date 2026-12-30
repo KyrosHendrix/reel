@@ -124,6 +124,13 @@ const TECH_TOKENS: &[&str] = &[
 
 const TITLE_WORD_TOKENS: &[&str] = &["opus", "proper"];
 
+const CHANNEL_COUNTS: &[&str] = &["1.0", "2.0", "2.1", "5.1", "7.1"];
+
+const VIDEO_CODECS: &[&str] = &[
+    "x264", "x265", "x.264", "x.265", "h264", "h265", "h.264", "h.265", "hevc", "avc", "av1",
+    "vp9", "xvid",
+];
+
 const CONTEXT_RELEASE_TOKENS: &[&str] = &[
     "web",
     "amzn",
@@ -276,15 +283,22 @@ fn strip_bracket_noise(input: &str) -> String {
 }
 
 fn is_paren_noise(inner: &str) -> bool {
-    let normalized = inner.replace(['.', '_'], " ");
-    let parts: Vec<&str> = normalized.split_whitespace().collect();
+    let parts: Vec<&str> = inner
+        .split(|c: char| c == '_' || c.is_whitespace())
+        .filter(|part| !part.trim_matches('.').is_empty())
+        .collect();
+    let has_opus = parts.iter().any(|part| title_word(part) == Some("opus"));
+    let is_noise = |part: &str| {
+        is_unambiguous_tech_token(part)
+            || is_context_release_token(part)
+            || title_word(part).is_some()
+            || is_crc_hex(part)
+            || part.chars().all(|c| matches!(c, '-' | '+' | '/'))
+    };
     !parts.is_empty()
         && parts.iter().all(|part| {
-            is_unambiguous_tech_token(part)
-                || is_context_release_token(part)
-                || TITLE_WORD_TOKENS.contains(&part.to_ascii_lowercase().as_str())
-                || is_crc_hex(part)
-                || part.chars().all(|c| matches!(c, '-' | '+' | '/'))
+            (has_opus && CHANNEL_COUNTS.contains(&trim_punctuation(part)))
+                || part.split('.').all(is_noise)
         })
 }
 
@@ -375,7 +389,7 @@ fn find_tech_cutoff(tokens: &[&str]) -> usize {
         let is_pair_tech = i + 1 < tokens.len() && is_tech_pair(tokens[i], tokens[i + 1]);
         if is_unambiguous_tech_token(tokens[i])
             || is_pair_tech
-            || is_tag_and_not_title_word(tokens[i - 1], tokens[i])
+            || is_tag_and_not_title_word(tokens, i)
         {
             cutoff = Some(i);
             break;
@@ -390,11 +404,78 @@ fn find_tech_cutoff(tokens: &[&str]) -> usize {
     cutoff
 }
 
-fn is_tag_and_not_title_word(previous: &str, token: &str) -> bool {
-    TITLE_WORD_TOKENS.contains(&token.to_ascii_lowercase().as_str())
-        && (token == "PROPER"
-            || unwrap_year(previous).is_some()
-            || parse_season_episode_token(previous).is_some())
+fn is_tag_and_not_title_word(tokens: &[&str], index: usize) -> bool {
+    let Some(word) = title_word(tokens[index]) else {
+        return false;
+    };
+    let (before, after) = (&tokens[..index], &tokens[index + 1..]);
+    let named = before
+        .iter()
+        .rposition(|token| !is_separator(token) && !is_context_release_token(token))
+        .map_or(before, |last| &before[..=last]);
+    if ends_with_year_or_episode(named) {
+        return true;
+    }
+    let follows_year_or_episode =
+        || (1..index).any(|end| ends_with_year_or_episode(&before[..end]));
+    if word == "proper" {
+        trim_punctuation(tokens[index]).starts_with("PROPER")
+            || (after.is_empty() && follows_year_or_episode())
+    } else {
+        starts_with_channel_count(after)
+            || (starts_with_video_codec(after) && follows_year_or_episode())
+    }
+}
+
+fn title_word(token: &str) -> Option<&'static str> {
+    let trimmed = trim_punctuation(token);
+    let word = trimmed.split_once('-').map_or(trimmed, |(word, _)| word);
+    TITLE_WORD_TOKENS
+        .iter()
+        .copied()
+        .find(|known| word.eq_ignore_ascii_case(known))
+}
+
+fn ends_with_year_or_episode(tokens: &[&str]) -> bool {
+    let Some((last, before)) = tokens.split_last() else {
+        return false;
+    };
+    unwrap_year(last).is_some()
+        || find_tv_episode(tokens).is_some_and(|(_, end, _)| end == tokens.len())
+        || (before.len() >= 2
+            && is_separator(before[before.len() - 1])
+            && parse_anime_episode_number(last).is_some())
+}
+
+fn starts_with_channel_count(tokens: &[&str]) -> bool {
+    starts_with_joined(tokens, ".", CHANNEL_COUNTS)
+}
+
+fn starts_with_video_codec(tokens: &[&str]) -> bool {
+    starts_with_joined(tokens, "", VIDEO_CODECS)
+}
+
+fn starts_with_joined(tokens: &[&str], separator: &str, known: &[&str]) -> bool {
+    let part = |index: usize| {
+        let token = trim_punctuation(tokens.get(index)?);
+        Some(
+            token
+                .split('-')
+                .next()
+                .unwrap_or(token)
+                .to_ascii_lowercase(),
+        )
+    };
+    let Some(first) = part(0) else {
+        return false;
+    };
+    known.contains(&first.as_str())
+        || part(1)
+            .is_some_and(|second| known.contains(&format!("{first}{separator}{second}").as_str()))
+}
+
+fn trim_punctuation(token: &str) -> &str {
+    token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'))
 }
 
 fn is_tech_pair(first: &str, second: &str) -> bool {
@@ -420,7 +501,7 @@ fn is_tech_pair(first: &str, second: &str) -> bool {
 }
 
 fn is_unambiguous_tech_token(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+    let trimmed = trim_punctuation(token);
     if trimmed.is_empty() {
         return false;
     }
@@ -437,7 +518,7 @@ fn is_unambiguous_tech_token(token: &str) -> bool {
 }
 
 fn is_context_release_token(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+    let trimmed = trim_punctuation(token);
     if trimmed.is_empty() {
         return false;
     }
@@ -751,6 +832,28 @@ mod tests {
             ("Show - 05 (Opus 1080p).mkv", "Show · 05"),
             ("Show.S01E02.PROPER.mkv", "Show · S01E02"),
             ("Show.S01E02.Pilot.PROPER.mkv", "Show · S01E02 · Pilot"),
+            ("Inception.2010.PROPER-SPARKS.mkv", "Inception (2010)"),
+            ("Show.S01E02.PROPER-LOL.mkv", "Show · S01E02"),
+            ("Inception.2010.Opus-GRP.mkv", "Inception (2010)"),
+            ("Inception.2010.WEB.Opus.x264-GRP.mkv", "Inception (2010)"),
+            ("Inception.2010.EXTENDED.Opus.1080p.mkv", "Inception (2010)"),
+            ("Show.S01E02.AMZN.Opus.1080p.mkv", "Show · S01E02"),
+            ("[Group] Show - 05 Opus 1080p.mkv", "Show · 05"),
+            ("Show - 05 Proper.mkv", "Show · 05"),
+            ("Show Season 1 Episode 2 Opus 1080p.mkv", "Show · S01E02"),
+            ("show.s01e02.pilot.proper.mkv", "show · S01E02 · pilot"),
+            ("Inception.2010.Extended.Proper.mkv", "Inception (2010)"),
+            ("Show.S01E02.Pilot.Opus.2.0.mkv", "Show · S01E02 · Pilot"),
+            ("Show.S01E02.Pilot.Opus.H.264.mkv", "Show · S01E02 · Pilot"),
+            ("Show S01E02 Pilot Opus 5.1.mkv", "Show · S01E02 · Pilot"),
+            ("Mr.Hollands.Opus.x264.mkv", "Mr Hollands Opus"),
+            ("Concert Opus 2.0.mkv", "Concert"),
+            ("Inception (2010) - Opus 1080p.mkv", "Inception (2010)"),
+            ("Show - S01E02 - Opus.mkv", "Show · S01E02"),
+            ("Movie (2010) (Opus, 1080p).mkv", "Movie (2010)"),
+            ("Movie (2010) (Opus-1080p).mkv", "Movie (2010)"),
+            ("Movie (2010) (Opus 2.0).mkv", "Movie (2010)"),
+            ("Movie (2010) (1080p.x264).mkv", "Movie (2010)"),
         ] {
             assert_eq!(display_title(name), title, "{name}");
         }
