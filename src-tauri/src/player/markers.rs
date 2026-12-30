@@ -176,6 +176,7 @@ fn markers_for(
     found_intro: &dyn Fn(Markers),
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Markers> {
+    prints.failed.clear();
     if media.contains("://") {
         return Some(Markers::without_intro(NoIntroReason::NotLocal));
     }
@@ -247,7 +248,6 @@ fn analyze(
     found_intro: &dyn Fn(&Markers),
     cancelled: &dyn Fn() -> bool,
 ) -> Option<(Markers, bool)> {
-    prints.failed.clear();
     let mut markers = Markers::default();
     let mut complete = true;
     let Some(found) = path.file_stem().and_then(|stem| episode(stem.to_str()?)) else {
@@ -403,11 +403,13 @@ impl Prints {
                 .map(|decoder| decoder.join().ok()?.ok())
                 .collect()
         });
+        let stopped = cancelled();
         for ((key, _, tail), print) in missing.into_iter().zip(decoded) {
             match print {
                 Some(print) => {
                     self.keep(key, tail, print);
                 }
+                None if stopped => {}
                 None => self.failed.push((key, tail)),
             }
         }
@@ -1389,8 +1391,10 @@ mod tests {
         assert!(attempted(&mut shelf.prints));
         shelf.prints.load(&mpv, &[(media, false)], &|| false);
         assert!(!attempted(&mut shelf.prints));
-        shelf.analyze(media.to_str().unwrap());
-        shelf.prints.failed.clear();
+        let missing = shelf.root.join("missing.mkv");
+        shelf.analyze(missing.to_str().unwrap());
+        assert!(attempted(&mut shelf.prints));
+        shelf.prints.load(&mpv, &[(media, false)], &|| true);
         assert!(attempted(&mut shelf.prints));
     }
 

@@ -584,8 +584,19 @@ impl<T: Transport> Player<T> {
                     }
                     self.set("pause", json!(!self.state.pause))?;
                 } else {
-                    self.transport.request(json!(["cycle", "pause"]))?;
-                    self.state.apply("pause", json!(!self.state.pause));
+                    let mut answers = self
+                        .transport
+                        .request_all(vec![
+                            json!(["cycle", "pause"]),
+                            json!(["get_property", "pause"]),
+                        ])
+                        .into_iter();
+                    answers.next().unwrap_or(Ok(Value::Null))?;
+                    let paused = answers
+                        .next()
+                        .and_then(|answer| answer.ok()?.as_bool())
+                        .unwrap_or(!self.state.pause);
+                    self.state.apply("pause", json!(paused));
                 }
             }
             Action::SeekBy { delta } if !self.state.idle_active => {

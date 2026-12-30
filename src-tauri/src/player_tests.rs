@@ -1319,6 +1319,10 @@ fn pausing_sends_one_command_that_toggles_the_live_value() {
     p.dispatch(Action::TogglePause).unwrap();
     assert_eq!(p.transport.commands, [json!(["cycle", "pause"])]);
     assert!(p.view().state.pause);
+    p.transport.properties.insert("pause".into(), json!(false));
+    p.state.pause = true;
+    p.dispatch(Action::TogglePause).unwrap();
+    assert!(p.view().state.pause);
     p.transport.fail = Some("cycle".into());
     assert!(p.dispatch(Action::TogglePause).is_err());
     assert!(p.view().state.pause);
