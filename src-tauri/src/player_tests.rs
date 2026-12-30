@@ -779,7 +779,14 @@ fn selecting_the_current_entry_starts_it_only_when_nothing_plays() {
 
 #[test]
 fn leaving_the_end_of_the_queue_plays_but_a_pause_is_kept() {
-    for (ended, paused_after) in [(true, false), (false, true)] {
+    let pause = Action::TogglePause;
+    let step = Action::FrameStep { backwards: false };
+    for (ended, chosen_pause, paused_after) in [
+        (true, None, false),
+        (false, None, true),
+        (true, Some(pause), true),
+        (true, Some(step), true),
+    ] {
         for (action, current, position) in [
             (Action::SelectQueue { id: 0 }, 1, 200.0),
             (Action::Previous, 1, 2.0),
@@ -788,14 +795,23 @@ fn leaving_the_end_of_the_queue_plays_but_a_pause_is_kept() {
         ] {
             let mut p = player();
             p.state.idle_active = false;
-            p.set("pause", json!(true)).unwrap();
+            p.set("pause", json!(false)).unwrap();
+            if let Some(chosen) = chosen_pause.clone() {
+                p.dispatch(chosen).unwrap();
+            }
+            p.transport.properties.insert("pause".into(), json!(true));
+            p.event(json!({"event":"property-change","name":"pause","data":true}))
+                .unwrap();
             set_queue(&mut p, current, 2);
             set_position(&mut p, position, 200.0);
             p.transport
                 .properties
                 .insert("eof-reached".into(), json!(ended));
             p.dispatch(action.clone()).unwrap();
-            assert_eq!(p.state.pause, paused_after, "{action:?} ended: {ended}");
+            assert_eq!(
+                p.state.pause, paused_after,
+                "{action:?} ended: {ended} chosen: {chosen_pause:?}"
+            );
         }
     }
 }
