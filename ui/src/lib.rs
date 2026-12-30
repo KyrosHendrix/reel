@@ -73,6 +73,41 @@ pub fn file_name(path: &str) -> String {
         .unwrap_or_else(|_| name.into())
 }
 
+const MIN_WINDOW: (f64, f64) = (440.0, 280.0);
+const MIN_FITTED_WIDTH: f64 = 640.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowFit {
+    preferred_width: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl WindowFit {
+    pub fn new(last: Option<Self>, current_width: f64, aspect: f64, max: (f64, f64)) -> Self {
+        let preferred_width = last
+            .filter(|fit| (fit.width - current_width).abs() < 2.0)
+            .map_or(current_width, |fit| fit.preferred_width);
+        let width = preferred_width.max(MIN_FITTED_WIDTH).min(max.0);
+        let height = (width / aspect).min(max.1);
+        Self {
+            preferred_width,
+            width: (height * aspect).max(MIN_WINDOW.0).round(),
+            height: height.max(MIN_WINDOW.1).round(),
+        }
+    }
+}
+
+pub fn shift_after_growth(position: f64, lengths: (f64, f64), area: (f64, f64)) -> f64 {
+    let (before, after) = lengths;
+    let (start, end) = (area.0, area.0 + area.1);
+    if after <= before || position + after <= end {
+        return 0.0;
+    }
+    let target = (end.max(position + before) - after).max(start);
+    (target - position).min(0.0)
+}
+
 pub fn queue_tooltip(title: &str, path: &str) -> String {
     if path.contains("://") {
         format!("{title}\n{path}")
@@ -328,6 +363,46 @@ mod tests {
         assert_eq!(file_name(r"C:\Films\A%20B.mkv"), "A B.mkv");
         assert_eq!(file_name("https://host/a%FF.mkv"), "a%FF.mkv");
         assert_eq!(repeat_label(&json!("no"), &json!("inf")), "Repeat all");
+    }
+
+    #[test]
+    fn a_window_returns_to_its_width_after_an_upright_video() {
+        let max = (1766.4, 956.8);
+        let size = |fit: WindowFit| (fit.width, fit.height);
+        let wide = WindowFit::new(None, 1120.0, 16.0 / 9.0, max);
+        assert_eq!(size(wide), (1120.0, 630.0));
+        let upright = WindowFit::new(Some(wide), 1120.0, 9.0 / 16.0, max);
+        assert_eq!(size(upright), (538.0, 957.0));
+        let next = WindowFit::new(Some(upright), 538.0, 16.0 / 9.0, max);
+        assert_eq!(size(next), (1120.0, 630.0));
+        let resized = WindowFit::new(Some(upright), 800.0, 16.0 / 9.0, max);
+        assert_eq!(size(resized), (800.0, 450.0));
+        let narrow = WindowFit::new(None, 1120.0, 9.0 / 16.0, (1177.6, 607.2));
+        assert_eq!(size(narrow), (440.0, 607.0));
+        let restored = WindowFit::new(Some(narrow), 440.0, 16.0 / 9.0, (1177.6, 607.2));
+        assert_eq!(restored.height, 607.0);
+    }
+
+    #[test]
+    fn a_fitted_window_stays_on_its_screen() {
+        let screen = (0.0, 1040.0);
+        assert_eq!(shift_after_growth(210.0, (660.0, 957.0), screen), -127.0);
+        assert_eq!(shift_after_growth(50.0, (280.0, 630.0), screen), 0.0);
+        assert_eq!(shift_after_growth(300.0, (660.0, 1200.0), screen), -300.0);
+        assert_eq!(shift_after_growth(-30.0, (660.0, 1200.0), screen), 0.0);
+        assert_eq!(
+            shift_after_growth(2500.0, (440.0, 1120.0), (1920.0, 1280.0)),
+            -420.0
+        );
+    }
+
+    #[test]
+    fn a_window_that_did_not_grow_stays_where_the_person_put_it() {
+        let screen = (0.0, 1920.0);
+        assert_eq!(shift_after_growth(1400.0, (1120.0, 1120.0), screen), 0.0);
+        assert_eq!(shift_after_growth(1400.0, (1120.0, 538.0), screen), 0.0);
+        assert_eq!(shift_after_growth(-300.0, (1120.0, 1120.0), screen), 0.0);
+        assert_eq!(shift_after_growth(1400.0, (1000.0, 1120.0), screen), -120.0);
     }
 
     #[test]
