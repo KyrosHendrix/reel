@@ -410,6 +410,12 @@ impl<T: Transport> Player<T> {
         Ok(())
     }
 
+    fn reached_the_end(&mut self) -> bool {
+        self.transport
+            .request(json!(["get_property", "eof-reached"]))
+            .is_ok_and(|ended| ended == true)
+    }
+
     fn on_first_queue_entry(&self) -> bool {
         self.state
             .playlist
@@ -632,6 +638,7 @@ impl<T: Transport> Player<T> {
             }
             Action::Previous if !self.state.idle_active => {
                 self.refresh(&["time-pos", "playlist", "loop-playlist"]);
+                let ended = self.reached_the_end();
                 let restart = self.state.time_pos > 3.0
                     || self.state.playlist.len() < 2
                     || (self.on_first_queue_entry() && !repeats(&self.state.loop_playlist));
@@ -643,13 +650,20 @@ impl<T: Transport> Player<T> {
                     self.transport.request(json!(["playlist-prev"]))?;
                     self.queue.observe_change();
                 }
+                if ended {
+                    self.set("pause", json!(false))?;
+                }
             }
             Action::Next if !self.state.idle_active => {
                 self.refresh(&["loop-playlist"]);
                 if repeats(&self.state.loop_playlist) || !self.on_last_queue_entry()? {
                     self.persist_resume_before_switch()?;
+                    let ended = self.reached_the_end();
                     self.transport.request(json!(["playlist-next"]))?;
                     self.queue.observe_change();
+                    if ended {
+                        self.set("pause", json!(false))?;
+                    }
                 }
             }
             Action::CycleRepeat => {
@@ -701,6 +715,7 @@ impl<T: Transport> Player<T> {
             )?,
             Action::SelectQueue { id } => {
                 if let Some((index, is_current)) = self.queue_entry(id)? {
+                    let ended = !is_current && self.reached_the_end();
                     if !is_current {
                         self.persist_resume_before_switch()?;
                     }
@@ -709,6 +724,9 @@ impl<T: Transport> Player<T> {
                             .request(json!(["playlist-play-index", index]))?;
                     }
                     self.queue.observe_change();
+                    if ended {
+                        self.set("pause", json!(false))?;
+                    }
                 }
             }
             Action::RemoveQueue { id } => {

@@ -778,6 +778,29 @@ fn selecting_the_current_entry_starts_it_only_when_nothing_plays() {
 }
 
 #[test]
+fn leaving_the_end_of_the_queue_plays_but_a_pause_is_kept() {
+    for (ended, paused_after) in [(true, false), (false, true)] {
+        for (action, current, position) in [
+            (Action::SelectQueue { id: 0 }, 1, 200.0),
+            (Action::Previous, 1, 2.0),
+            (Action::Previous, 1, 200.0),
+            (Action::Next, 0, 200.0),
+        ] {
+            let mut p = player();
+            p.state.idle_active = false;
+            p.set("pause", json!(true)).unwrap();
+            set_queue(&mut p, current, 2);
+            set_position(&mut p, position, 200.0);
+            p.transport
+                .properties
+                .insert("eof-reached".into(), json!(ended));
+            p.dispatch(action.clone()).unwrap();
+            assert_eq!(p.state.pause, paused_after, "{action:?} ended: {ended}");
+        }
+    }
+}
+
+#[test]
 fn b2_ineligible_replace_removes_stale_resume_before_loading() {
     let mut p = player();
     set_position(&mut p, 175.0, 180.0);
