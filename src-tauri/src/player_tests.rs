@@ -1479,6 +1479,68 @@ fn playing_right_after_a_seek_starts_over_only_at_the_end() {
 }
 
 #[test]
+fn playing_after_the_last_frame_starts_over_when_the_duration_is_longer() {
+    for (seeks, starts_over) in [
+        (vec![], true),
+        (vec![Action::SeekBy { delta: 10.0 }], true),
+        (vec![Action::SeekBy { delta: -5.0 }], false),
+        (vec![Action::Jump { fraction: 0.5 }], false),
+        (
+            vec![Action::Seek {
+                fraction: 0.5,
+                exact: true,
+            }],
+            false,
+        ),
+    ] {
+        let mut p = player();
+        p.state.idle_active = false;
+        set_position(&mut p, 18.0, 20.0);
+        for (name, value) in [("pause", true), ("eof-reached", true)] {
+            p.transport.properties.insert(name.into(), json!(value));
+            p.event(json!({"event":"property-change","name":name,"data":value}))
+                .unwrap();
+        }
+        for seek in &seeks {
+            p.dispatch(seek.clone()).unwrap();
+        }
+        p.transport.commands.clear();
+        p.dispatch(Action::TogglePause).unwrap();
+        let restart = json!(["seek", 0, "absolute"]);
+        assert_eq!(
+            p.transport.commands.contains(&restart),
+            starts_over,
+            "{seeks:?}"
+        );
+        assert_eq!(p.transport.properties["pause"], json!(false), "{seeks:?}");
+        assert!(!p.view().state.pause);
+        assert!(!p.view().state.eof_reached);
+    }
+}
+
+#[test]
+fn a_stale_end_does_not_restart_playback() {
+    for live in [Some(json!(false)), None] {
+        let mut p = player();
+        p.state.idle_active = false;
+        set_position(&mut p, 10.0, 20.0);
+        p.state.eof_reached = true;
+        p.transport.properties.insert("pause".into(), json!(true));
+        match live {
+            Some(live) => {
+                p.transport.properties.insert("eof-reached".into(), live);
+            }
+            None => p.transport.unavailable = vec!["eof-reached"],
+        }
+        p.dispatch(Action::TogglePause).unwrap();
+        assert_eq!(
+            p.transport.commands,
+            [json!(["set_property", "pause", false])]
+        );
+    }
+}
+
+#[test]
 fn seeking_while_a_file_loads_reports_no_failure() {
     let mut p = player();
     p.state.idle_active = false;

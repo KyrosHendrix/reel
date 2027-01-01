@@ -13,6 +13,7 @@ pub const OBSERVED: &[&str] = &[
     "duration",
     "time-pos",
     "pause",
+    "eof-reached",
     "volume",
     "mute",
     "speed",
@@ -334,7 +335,7 @@ impl<T: Transport> Player<T> {
                 Ok(value) => {
                     self.state.apply(name, value);
                 }
-                Err(_) if matches!(*name, "time-pos" | "duration") => {
+                Err(_) if matches!(*name, "time-pos" | "duration" | "eof-reached") => {
                     self.state.apply(name, Value::Null);
                 }
                 Err(_) => {}
@@ -351,9 +352,16 @@ impl<T: Transport> Player<T> {
         } else {
             None
         };
+        let backwards = match target {
+            Some(target) => target < self.state.time_pos,
+            None => amount.as_f64().is_some_and(|delta| delta < 0.0),
+        };
         let sought = self.transport.request(json!(["seek", amount, mode]));
         match sought {
             Ok(_) => {
+                if backwards {
+                    self.state.eof_reached = false;
+                }
                 self.state.time_pos = target.unwrap_or(self.state.time_pos);
                 Ok(true)
             }
@@ -605,9 +613,9 @@ impl<T: Transport> Player<T> {
                 let near_end = |state: &PlayerState, seconds| {
                     state.duration > 0.0 && state.time_pos >= state.duration - seconds
                 };
-                if near_end(&self.state, 1.0) {
-                    self.refresh(&["pause", "duration", "time-pos"]);
-                    if self.state.pause && near_end(&self.state, 0.25) {
+                if self.state.eof_reached || near_end(&self.state, 1.0) {
+                    self.refresh(&["pause", "duration", "time-pos", "eof-reached"]);
+                    if self.state.pause && (self.state.eof_reached || near_end(&self.state, 0.25)) {
                         self.seek(json!(0), "absolute")?;
                     }
                     self.set("pause", json!(!self.state.pause))?;

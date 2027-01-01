@@ -24,7 +24,7 @@ const SIMILAR_BITS: u32 = 10;
 const SMOOTHING: usize = 15;
 const MIN_DENSITY: usize = 12;
 const MAX_GAP: usize = 31;
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const CREDITS_END_SLACK: f64 = 45.0;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(90);
 const RECENT_PRINTS: usize = 8;
@@ -915,34 +915,44 @@ fn parse_episode(stem: &str) -> Option<Episode> {
             .filter(|c| c.is_alphanumeric())
             .collect::<String>()
     };
-    for at in 0..bytes.len() {
-        if !boundary(at) {
-            continue;
-        }
-        if bytes[at] == b's' {
-            if let Some((season, next)) = digits(bytes, at + 1, 2) {
-                if bytes.get(next) == Some(&b'e') {
-                    if let Some((number, _)) = digits(bytes, next + 1, 3) {
-                        return Some(Episode {
-                            series: series(at),
-                            season,
-                            number,
-                        });
-                    }
-                }
-            }
-        }
-        if let Some((season, next)) = digits(bytes, at, 2) {
-            if bytes.get(next) == Some(&b'x') {
-                if let Some((number, end)) = digits(bytes, next + 1, 3) {
-                    if bytes.get(end).is_none_or(|b| !b.is_ascii_alphanumeric()) {
-                        return Some(Episode {
-                            series: series(at),
-                            season,
-                            number,
-                        });
-                    }
-                }
+    let separated = |at: usize| {
+        at + bytes[at..]
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'.' | b'_' | b'-'))
+            .count()
+    };
+    let season_episode = |at: usize| {
+        lower[at..].strip_prefix('s')?;
+        let (season, next) = digits(bytes, at + 1, 2)?;
+        lower[next..].strip_prefix('e')?;
+        let (number, _) = digits(bytes, next + 1, 3)?;
+        Some((season, number))
+    };
+    let spelled_out = |at: usize| {
+        lower[at..].strip_prefix("season")?;
+        let (season, next) = digits(bytes, separated(at + "season".len()), 2)?;
+        let marker = separated(next);
+        lower[marker..].strip_prefix("episode")?;
+        let (number, _) = digits(bytes, separated(marker + "episode".len()), 3)?;
+        Some((season, number))
+    };
+    let crossed = |at: usize| {
+        let (season, next) = digits(bytes, at, 2)?;
+        lower[next..].strip_prefix('x')?;
+        let (number, end) = digits(bytes, next + 1, 3)?;
+        let bounded = bytes.get(end).is_none_or(|b| !b.is_ascii_alphanumeric());
+        (end - next > 2 && bounded).then_some((season, number))
+    };
+    let layouts: [&dyn Fn(usize) -> Option<(u32, u32)>; 3] =
+        [&season_episode, &spelled_out, &crossed];
+    for layout in layouts {
+        for (at, _) in lower.char_indices().filter(|&(at, _)| boundary(at)) {
+            if let Some((season, number)) = layout(at) {
+                return Some(Episode {
+                    series: series(at),
+                    season,
+                    number,
+                });
             }
         }
     }
@@ -979,13 +989,7 @@ fn parse_episode(stem: &str) -> Option<Episode> {
             if !boundary(at) {
                 continue;
             }
-            let rest = at + marker.len();
-            let start = rest
-                + bytes[rest..]
-                    .iter()
-                    .take_while(|b| matches!(b, b' ' | b'.' | b'_' | b'-'))
-                    .count();
-            if let Some((number, _)) = digits(bytes, start, 3) {
+            if let Some((number, _)) = digits(bytes, separated(search), 3) {
                 return Some(Episode {
                     series: series(at),
                     season: 0,
@@ -1004,6 +1008,9 @@ fn is_video(path: &Path) -> bool {
 }
 
 fn episodes(path: &Path) -> Option<(Episode, Vec<(Episode, PathBuf)>)> {
+    if !is_video(path) || !path.is_file() {
+        return None;
+    }
     let own = episode(path.file_stem()?.to_str()?)?;
     let folder = path
         .parent()
@@ -1303,6 +1310,48 @@ mod tests {
         assert_eq!(parsed("Movie.2019.1080p.x264"), None);
         assert_eq!(parsed("Blade Runner 2049"), None);
         assert_eq!(parsed("1920x1080 sample"), None);
+        assert_eq!(parsed("Show 4x3 S01E01"), Some(("show4x3".into(), 1, 1)));
+        assert_eq!(parsed("Show 4x03 S01E02"), Some(("show4x03".into(), 1, 2)));
+        assert_eq!(parsed("Movie 4x3"), None);
+        assert_eq!(parsed("Movie 4x4"), None);
+        for name in [
+            "Show Season 2 Episode 01",
+            "Show.Season.2.Episode.1",
+            "Show_Season_02_Episode_001",
+            "Show - Season 2 - Episode 01 - Title",
+        ] {
+            assert_eq!(parsed(name), Some(("show".into(), 2, 1)), "{name}");
+        }
+        assert_eq!(parsed("Caf\u{e9} 1x07"), Some(("caf\u{e9}".into(), 1, 7)));
+    }
+
+    #[test]
+    fn later_episodes_continue_into_the_next_spelled_out_season() {
+        let shelf = Shelf::new("spelled-out-seasons");
+        let names = [
+            "Show Season 1 Episode 01.mkv",
+            "Show Season 1 Episode 02.mkv",
+            "Show Season 2 Episode 01.mkv",
+        ];
+        let paths = names.map(|name| shelf.root.join(name));
+        for path in &paths {
+            std::fs::write(path, b"").unwrap();
+        }
+        assert_eq!(later_episodes(&paths[0]), paths[1..]);
+        assert_eq!(partners(&paths[0]), paths[1..2]);
+    }
+
+    #[test]
+    fn a_folder_named_like_an_episode_has_no_later_episodes() {
+        let shelf = Shelf::new("episode-folder");
+        for name in ["Show S01E01", "Show S01E01.mkv"] {
+            let folder = shelf.root.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("clip.mkv"), b"").unwrap();
+        }
+        std::fs::write(shelf.root.join("Show S01E02.mkv"), b"").unwrap();
+        assert!(later_episodes(&shelf.root.join("Show S01E01")).is_empty());
+        assert!(later_episodes(&shelf.root.join("Show S01E01.mkv")).is_empty());
     }
 
     #[test]

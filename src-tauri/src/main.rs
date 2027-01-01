@@ -45,6 +45,22 @@ fn connect(pipe: &str, child: &Mutex<Child>) -> Result<Conn, String> {
     }
 }
 
+fn launch_arguments(arguments: impl IntoIterator<Item = OsString>) -> (bool, Vec<OsString>) {
+    let mut quiet = false;
+    let mut options = true;
+    let media = arguments
+        .into_iter()
+        .filter(|argument| {
+            let quiets = options && argument == "--quiet";
+            let ends_options = options && argument == "--";
+            quiet |= quiets;
+            options &= !ends_options;
+            !quiets && !ends_options
+        })
+        .collect();
+    (quiet, media)
+}
+
 fn media_argument(argument: OsString) -> String {
     let text = argument.to_string_lossy();
     if text.contains("://") {
@@ -138,7 +154,7 @@ fn launch_mpv(
 }
 
 impl Engine {
-    fn start(app: AppHandle, quiet: bool) -> Engine {
+    fn start(app: AppHandle, quiet: bool, media: Vec<OsString>) -> Engine {
         let (sender, receiver) = mpsc::sync_channel(256);
         let (window, window_ready) = mpsc::channel::<isize>();
         let child = Arc::new(OnceLock::new());
@@ -176,11 +192,7 @@ impl Engine {
                     return;
                 }
             };
-            let files = std::env::args_os()
-                .skip(1)
-                .filter(|argument| !argument.to_string_lossy().starts_with("--"))
-                .map(media_argument)
-                .collect();
+            let files = media.into_iter().map(media_argument).collect();
             let preferences_path = config_root.join("preferences.json");
             let markers_sender = sender.clone();
             thread::spawn(move || pump_events(events, sender));
@@ -331,7 +343,7 @@ async fn player_snapshot(
 }
 
 fn main() {
-    let quiet = std::env::args_os().skip(1).any(|arg| arg == "--quiet");
+    let (quiet, media) = launch_arguments(std::env::args_os().skip(1));
     let mut context = tauri::generate_context!();
     if quiet {
         for window in &mut context.config_mut().app.windows {
@@ -368,6 +380,27 @@ fn main() {
         .invoke_handler(tauri::generate_handler![player_action, player_snapshot])
         .build(context)
         .expect("error while running Reel");
-    app.manage(Engine::start(app.handle().clone(), quiet));
+    app.manage(Engine::start(app.handle().clone(), quiet, media));
     app.run(|_, _| {});
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_names_that_start_with_dashes_are_kept() {
+        for (arguments, quiet, media) in [
+            (vec!["--quiet", "--clip.mkv"], true, vec!["--clip.mkv"]),
+            (vec!["a.mkv", "--quiet"], true, vec!["a.mkv"]),
+            (vec!["--", "--quiet", "--"], false, vec!["--quiet", "--"]),
+            (vec![], false, vec![]),
+        ] {
+            let parsed = launch_arguments(arguments.into_iter().map(OsString::from));
+            assert_eq!(
+                parsed,
+                (quiet, media.into_iter().map(OsString::from).collect())
+            );
+        }
+    }
 }

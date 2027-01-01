@@ -339,6 +339,62 @@ impl PointerWake {
     }
 }
 
+#[derive(Default)]
+pub struct Scrub {
+    value: Option<f64>,
+    request: Option<u64>,
+}
+
+impl Scrub {
+    pub fn value(&self) -> Option<f64> {
+        self.value
+    }
+
+    pub fn seek(&mut self, value: f64, commit: Option<u64>) {
+        self.value = Some(value);
+        self.request = commit;
+    }
+
+    pub fn uncommitted(&self) -> Option<f64> {
+        self.value.filter(|_| self.request.is_none())
+    }
+
+    pub fn completed(&mut self, request: u64) -> bool {
+        let committed = self.request == Some(request);
+        if committed {
+            *self = Self::default();
+        }
+        committed
+    }
+}
+
+#[derive(Default)]
+pub struct SurfacePress(Option<(i32, i32)>);
+
+impl SurfacePress {
+    pub fn at(x: i32, y: i32) -> Self {
+        Self(Some((x, y)))
+    }
+
+    pub fn drags(&mut self, position: (i32, i32), held: bool, fullscreen: bool) -> bool {
+        if !held {
+            self.0 = None;
+        }
+        let moved = self
+            .0
+            .is_some_and(|(x, y)| f64::from(position.0 - x).hypot(f64::from(position.1 - y)) > 6.0);
+        let drags = moved && !fullscreen;
+        if drags {
+            self.0 = None;
+        }
+        drags
+    }
+
+    pub fn click(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+}
+
 pub fn repeat_label(file: &Value, playlist: &Value) -> &'static str {
     if reel_model::repeats(file) {
         "Repeat one"
@@ -746,6 +802,49 @@ mod tests {
         assert!(state.is_visible());
 
         assert!(!state.wake(301.0));
+    }
+
+    #[test]
+    fn a_scrub_stays_uncommitted_until_its_exact_seek_is_answered() {
+        let mut scrub = Scrub::default();
+        assert_eq!(scrub.uncommitted(), None);
+        scrub.seek(40.0, None);
+        scrub.seek(0.0, None);
+        assert_eq!(scrub.uncommitted(), Some(0.0));
+        assert!(!scrub.completed(2));
+        scrub.seek(0.0, Some(3));
+        assert_eq!(scrub.uncommitted(), None);
+        assert_eq!(scrub.value(), Some(0.0));
+        assert!(!scrub.completed(2));
+        assert!(scrub.completed(3));
+        assert_eq!(scrub.value(), None);
+    }
+
+    #[test]
+    fn a_new_scrub_outlives_the_answer_to_the_previous_one() {
+        let mut scrub = Scrub::default();
+        scrub.seek(10.0, Some(1));
+        scrub.seek(20.0, None);
+        assert!(!scrub.completed(1));
+        assert_eq!(scrub.uncommitted(), Some(20.0));
+    }
+
+    #[test]
+    fn a_surface_press_drags_only_while_the_button_is_held() {
+        let mut press = SurfacePress::at(100, 100);
+        assert!(!press.drags((104, 104), true, false));
+        assert!(press.drags((110, 100), true, false));
+        assert!(!press.click());
+
+        let mut released = SurfacePress::at(100, 100);
+        assert!(!released.drags((110, 100), false, false));
+        assert!(!released.drags((200, 100), true, false));
+        assert!(!released.click());
+
+        let mut fullscreen = SurfacePress::at(100, 100);
+        assert!(!fullscreen.drags((200, 100), true, true));
+        assert!(fullscreen.click());
+        assert!(!fullscreen.click());
     }
 
     #[test]
