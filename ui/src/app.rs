@@ -19,7 +19,8 @@ use reel_ui::{
     accept_revision, active_skip_with_markers, browser_command, clock, display_title, file_name,
     intro_from_current_chapter, no_intro_note, pasted_paths, queue_tooltip, record_progress,
     repeat_label, repeats_while_held, replaces_preview, shift_after_growth, shortcut, Markers,
-    PointerWake, QueueScroll, Shortcut, SkipPrompt, SkipTarget, WheelVolume, WindowFit,
+    PointerWake, QueueScroll, Scrub, Shortcut, SkipPrompt, SkipTarget, SurfacePress, WheelVolume,
+    WindowFit,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -86,10 +87,11 @@ pub enum Msg {
     WindowState(bool, bool),
     Fit(Option<WindowFit>),
     Scrub(f64, bool),
+    ScrubEnd,
+    PointerEnd { on_surface: bool },
     SurfaceDown(PointerEvent),
     SurfaceMove(PointerEvent),
     SurfaceClick,
-    SurfaceCancel,
 }
 
 pub struct App {
@@ -124,9 +126,8 @@ pub struct App {
     dropping: bool,
     chrome: PointerWake,
     wheel: WheelVolume,
-    press: Option<(i32, i32)>,
-    scrub: Option<f64>,
-    scrub_request: Option<u64>,
+    press: SurfacePress,
+    scrub: Scrub,
     fitted: Option<String>,
     fitting: bool,
     window_fit: Option<WindowFit>,
@@ -257,8 +258,7 @@ impl App {
             view.state.playlist = self.view.state.playlist.clone();
         }
         if self.view.state.path != view.state.path || view.state.duration <= 0.0 {
-            self.scrub = None;
-            self.scrub_request = None;
+            self.scrub = Scrub::default();
         }
         let title_changed = self.view.state.media_title != view.state.media_title;
         if self.view.state.path != view.state.path
@@ -325,7 +325,7 @@ impl App {
 
     fn shown_playhead(&self) -> Playhead {
         Playhead {
-            time: self.scrub.unwrap_or(self.view.state.time_pos),
+            time: self.scrub.value().unwrap_or(self.view.state.time_pos),
             buffered: self.view.state.demuxer_cache_time,
         }
     }
@@ -346,7 +346,7 @@ impl App {
             && !self.queue
             && self.panel.is_none()
             && !self.help
-            && self.scrub.is_none())
+            && self.scrub.value().is_none())
         .then(|| {
             active_skip_with_markers(
                 state,
@@ -427,6 +427,7 @@ impl App {
     fn set_panel(&mut self, panel: Option<Panel>) {
         let previous = self.panel;
         self.panel = panel;
+        self.press = SurfacePress::default();
         self.font_menu = false;
         self.wake();
         self.focus_after_render = Some(
@@ -604,7 +605,7 @@ impl App {
             && state.path.is_some()
             && !state.seeking
             && !state.paused_for_cache
-            && self.scrub.is_none()
+            && self.scrub.value().is_none()
             && (0.0..state.duration).contains(&state.time_pos))
         .then_some(state.time_pos)
     }
@@ -703,6 +704,23 @@ impl Component for App {
             EventListenerOptions::run_in_capture_phase(),
             move |_| pointer_down.set(true),
         ));
+        for (kind, released) in [("pointerup", true), ("pointercancel", false)] {
+            let link = ctx.link().clone();
+            listeners.push(EventListener::new_with_options(
+                &doc,
+                kind,
+                EventListenerOptions::run_in_capture_phase(),
+                move |e| {
+                    link.send_message(Msg::PointerEnd {
+                        on_surface: released && within(target_element(e).as_ref(), "#surface"),
+                    })
+                },
+            ));
+        }
+        let link = ctx.link().clone();
+        listeners.push(EventListener::new(&window(), "blur", move |_| {
+            link.send_message(Msg::ScrubEnd)
+        }));
         let link = ctx.link().clone();
         listeners.push(EventListener::new(&doc, "paste", move |e| {
             if let Some(e) = e.dyn_ref::<ClipboardEvent>() {
@@ -755,9 +773,8 @@ impl Component for App {
             dropping: false,
             chrome: PointerWake::shown(now()),
             wheel: WheelVolume::default(),
-            press: None,
-            scrub: None,
-            scrub_request: None,
+            press: SurfacePress::default(),
+            scrub: Scrub::default(),
             fitted: None,
             fitting: false,
             window_fit: None,
@@ -849,11 +866,7 @@ impl Component for App {
                     self.appearance = None;
                     render = true;
                 }
-                if self.scrub_request == Some(id) {
-                    self.scrub = None;
-                    self.scrub_request = None;
-                    render = true;
-                }
+                render |= self.scrub.completed(id);
                 return render;
             }
             Msg::Key(event) => {
@@ -906,7 +919,7 @@ impl Component for App {
                     && !self.view.state.idle_active
                     && !self.help
                     && self.panel.is_none()
-                    && self.scrub.is_none()
+                    && self.scrub.value().is_none()
                     && now() - self.chrome.last_wake() >= 2200.0
                     && document().query_selector(busy).ok().flatten().is_none()
                 {
@@ -939,7 +952,7 @@ impl Component for App {
                 self.queue = false;
                 self.queue_playlists = false;
                 self.set_panel(None);
-                self.press = None;
+                self.scrub = Scrub::default();
                 self.dropping = false;
                 self.focus_after_render = Some("#cinema-toggle".into());
             }
@@ -1009,7 +1022,6 @@ impl Component for App {
             }
             Msg::Scrub(value, exact) => {
                 if self.view.state.duration > 0.0 {
-                    self.scrub = Some(value);
                     let id = self.send(
                         ctx,
                         Action::Seek {
@@ -1017,33 +1029,43 @@ impl Component for App {
                             exact,
                         },
                     );
-                    if exact {
-                        self.scrub_request = Some(id);
-                    }
+                    self.scrub.seek(value, exact.then_some(id));
                 }
             }
+            Msg::ScrubEnd => {
+                if let Some(value) = self.scrub.uncommitted() {
+                    ctx.link().send_message(Msg::Scrub(value, true));
+                }
+                return false;
+            }
+            Msg::PointerEnd { on_surface } => {
+                if !on_surface {
+                    self.press = SurfacePress::default();
+                }
+                if self.scrub.uncommitted().is_some() {
+                    let link = ctx.link().clone();
+                    Timeout::new(0, move || link.send_message(Msg::ScrubEnd)).forget();
+                }
+                return false;
+            }
             Msg::SurfaceDown(event) => {
-                if event.button() == 0 {
-                    self.press = Some((event.client_x(), event.client_y()));
+                if event.button() == 0 && self.panel.is_none() {
+                    self.press = SurfacePress::at(event.client_x(), event.client_y());
                 }
             }
             Msg::SurfaceMove(event) => {
-                if !self.fullscreen
-                    && self.press.is_some_and(|(x, y)| {
-                        f64::from(event.client_x() - x).hypot(f64::from(event.client_y() - y)) > 6.0
-                    })
-                {
-                    self.press = None;
+                let held = event.buttons() & 1 != 0;
+                let position = (event.client_x(), event.client_y());
+                if self.press.drags(position, held, self.fullscreen) {
                     Self::window_request(ctx, "startDragging", json!([]));
                 }
                 return false;
             }
             Msg::SurfaceClick => {
-                if self.press.take().is_some() && self.paused() {
+                if self.press.click() && self.paused() {
                     self.send(ctx, Action::TogglePause);
                 }
             }
-            Msg::SurfaceCancel => self.press = None,
         }
         true
     }
@@ -1146,7 +1168,7 @@ impl Component for App {
             <div id="app" data-chrome={if self.chrome.is_visible() { "shown" } else { "hidden" }} data-fullscreen={self.fullscreen.to_string()} data-cinema={self.cinema.then_some("")}
                 onpointermove={ctx.link().callback(|_| Msg::Wake)} onpointerdown={if self.panel.is_some() { dismiss } else { ctx.link().callback(|_| Msg::Wake) }}>
                 <div id="surface" onpointerdown={ctx.link().callback(Msg::SurfaceDown)} onpointermove={ctx.link().callback(Msg::SurfaceMove)}
-                    onpointercancel={ctx.link().callback(|_| Msg::SurfaceCancel)} onclick={ctx.link().callback(|_| Msg::SurfaceClick)}
+                    onclick={ctx.link().callback(|_| Msg::SurfaceClick)}
                     ondblclick={ctx.link().callback(|_| Msg::Fullscreen)}/>
                 if state.idle_active {
                     <section id="empty">

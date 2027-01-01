@@ -167,6 +167,20 @@ impl Session {
         Ok(())
     }
 
+    pub fn pointer(&mut self, kind: &str, (x, y): (f64, f64), held: bool) -> Result<()> {
+        let button = if kind == "mouseMoved" && !held {
+            "none"
+        } else {
+            "left"
+        };
+        self.cdp(
+            "Input.dispatchMouseEvent",
+            json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": u8::from(held), "clickCount": 1 }),
+        )?;
+        delay(60);
+        Ok(())
+    }
+
     pub fn stroke(&mut self, key: &str, code: u32, typed: Option<&str>) -> Result<()> {
         for kind in ["keyDown", "keyUp"] {
             let mut params = json!({ "type": kind, "key": key, "windowsVirtualKeyCode": code });

@@ -1,7 +1,7 @@
 use crate::dialog::save_as;
-use crate::session::{close, record, Fixture, Session};
+use crate::session::{close, ffmpeg, record, Fixture, Session};
 use anyhow::{ensure, Context, Result};
-use reel_verify::{expect_same, js, num, text, until, wait};
+use reel_verify::{delay, expect_same, js, num, text, until, wait};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{absolute, Path, PathBuf};
@@ -85,6 +85,196 @@ fn paths(paths: &[&Path]) -> Vec<String> {
 
 fn open(ui: &mut Session, files: &[&Path], append: bool) -> Result<Value> {
     ui.invoke(json!({ "type": "open_paths", "paths": paths(files), "append": append }))
+}
+
+fn point(ui: &mut Session, expression: &str) -> Result<(f64, f64)> {
+    let point = ui.evaluate(expression)?;
+    Ok((num(&point[0])?, num(&point[1])?))
+}
+
+fn scrub_back_to_the_start(ui: &mut Session, results: &mut Vec<Value>) -> Result<()> {
+    let along = |fraction: f64| {
+        format!(
+            r#"(() => {{ const r = document.querySelector('[role=slider][aria-label="Seek"]').getBoundingClientRect(); return [r.left + 2 + (r.width - 4) * {fraction}, r.top + r.height / 2]; }})()"#
+        )
+    };
+    let value = r#"Number(document.querySelector('[role=slider][aria-label="Seek"]').value)"#;
+    ui.mpv(json!(["set_property", "pause", true]))?;
+    ui.mpv(json!(["seek", 0, "absolute+exact"]))?;
+    wait("slider at the start", || {
+        ui.truth(&format!("{value} === 0"))
+    })?;
+    let (start, middle) = (point(ui, &along(0.0))?, point(ui, &along(0.5))?);
+    ui.pointer("mouseMoved", start, false)?;
+    ui.pointer("mousePressed", start, true)?;
+    ui.pointer("mouseMoved", middle, true)?;
+    wait("drag previews the middle", || {
+        ui.truth(&format!("{value} > 50"))
+    })?;
+    ui.pointer("mouseMoved", start, true)?;
+    wait("drag returns to the start", || {
+        ui.truth(&format!("{value} === 0"))
+    })?;
+    ui.pointer("mouseReleased", start, false)?;
+    wait("returned scrub seeks to the start", || {
+        Ok(num(&ui.get("time-pos")?)? < 0.5)
+    })?;
+    ui.mpv(json!(["set_property", "pause", false]))?;
+    wait("slider follows playback after a returned scrub", || {
+        let shown = num(&ui.evaluate(value)?)?;
+        Ok(shown > 0.5 && (shown - num(&ui.get("time-pos")?)?).abs() < 1.0)
+    })?;
+    ui.click(VIDEO_MENU, None)?;
+    ui.click("#menu button", Some("Intro timing…"))?;
+    wait("Mark intro start is available", || {
+        ui.truth(r##"[...document.querySelectorAll("#menu button")].some(e => e.textContent.trim() === "Mark intro start" && !e.disabled)"##)
+    })?;
+    ui.key("#menu button", "Escape", 27)?;
+    ui.evaluate("document.activeElement?.blur()")?;
+    ui.mouse(40.0, 120.0)?;
+    wait("controls hide after a returned scrub", || {
+        ui.truth(r##"document.querySelector("#app").dataset.chrome === "hidden""##)
+    })?;
+    ui.mouse(44.0, 120.0)?;
+    let (from, to) = (point(ui, &along(0.2))?, point(ui, &along(0.6))?);
+    ui.pointer("mousePressed", from, true)?;
+    ui.pointer("mouseMoved", to, true)?;
+    ui.pointer("mouseReleased", to, false)?;
+    wait("ordinary scrub commits", || {
+        let position = num(&ui.get("time-pos")?)?;
+        Ok(position > 70.0 && (num(&ui.evaluate(value)?)? - position).abs() < 1.0)
+    })?;
+    pass(
+        results,
+        "A scrub that returns to its start releases the timeline, Mark intro start, and auto-hide",
+        json!({}),
+    );
+    Ok(())
+}
+
+fn surface_presses(ui: &mut Session, results: &mut Vec<Value>) -> Result<()> {
+    let surface = (40.0, 120.0);
+    ui.mpv(json!(["set_property", "pause", true]))?;
+    ui.mouse(surface.0, surface.1)?;
+    ensure!(
+        ui.truth("document.elementFromPoint(40, 120)?.id === 'surface'")?,
+        "the press must land on the surface"
+    );
+    ui.click(r#"button[aria-label="Playback speed"]"#, None)?;
+    wait("speed menu opens", || {
+        ui.truth(r##"Boolean(document.querySelector("#menu"))"##)
+    })?;
+    ui.pointer("mousePressed", surface, true)?;
+    ui.pointer("mouseReleased", surface, false)?;
+    wait("surface press dismisses the menu", || {
+        ui.truth(r##"!document.querySelector("#menu")"##)
+    })?;
+    delay(300);
+    ensure!(
+        ui.get("pause")? == true,
+        "dismissing a menu must not resume playback"
+    );
+    ui.pointer("mousePressed", surface, true)?;
+    ui.pointer("mouseReleased", surface, false)?;
+    wait("surface click resumes playback", || {
+        ui.is("pause", &json!(false))
+    })?;
+    ui.mpv(json!(["set_property", "pause", true]))?;
+
+    ui.evaluate(
+        r#"(() => {
+    window.__reelDrags = 0;
+    const type = Object.getPrototypeOf(window.__TAURI__.window.getCurrentWindow());
+    window.__reelStartDragging = type.startDragging;
+    type.startDragging = async () => { window.__reelDrags += 1; };
+  })()"#,
+    )?;
+    let edge = point(
+        ui,
+        r##"(() => {
+    const r = document.querySelector("#controls").getBoundingClientRect();
+    const at = (x, y) => document.elementFromPoint(x, y);
+    for (let x = Math.ceil(r.left); x < r.right; x += 4)
+      for (let y = Math.floor(r.bottom); y > r.top - 10; y--)
+        if (at(x, y)?.id === "surface" && at(x, y + 4)?.closest("#controls")) return [x, y];
+  })()"##,
+    )?;
+    let over_controls = (edge.0, edge.1 + 4.0);
+    ensure!(
+        ui.truth(&format!(
+            "document.elementFromPoint({}, {})?.id !== 'surface'",
+            over_controls.0, over_controls.1
+        ))?,
+        "the release must land outside the surface"
+    );
+    ui.pointer("mousePressed", edge, true)?;
+    ui.pointer("mouseMoved", over_controls, true)?;
+    ui.pointer("mouseReleased", over_controls, false)?;
+    ui.pointer("mouseMoved", surface, false)?;
+    delay(200);
+    expect_same(
+        &ui.evaluate("window.__reelDrags")?,
+        json!(0),
+        "window drags without a held button",
+    )?;
+    ui.pointer("mousePressed", surface, true)?;
+    ui.pointer("mouseMoved", (surface.0 + 20.0, surface.1), true)?;
+    wait("held surface press drags the window", || {
+        ui.truth("window.__reelDrags === 1")
+    })?;
+    ui.pointer("mouseReleased", (surface.0 + 20.0, surface.1), false)?;
+    ui.evaluate("Object.getPrototypeOf(window.__TAURI__.window.getCurrentWindow()).startDragging = window.__reelStartDragging")?;
+    pass(
+        results,
+        "Surface presses neither resume playback behind a menu nor drag the window after release",
+        json!({}),
+    );
+    Ok(())
+}
+
+fn play_after_a_long_last_frame(
+    f: &Fixture,
+    ui: &mut Session,
+    results: &mut Vec<Value>,
+) -> Result<()> {
+    let slideshow = f.profile.join("slideshow.mkv");
+    ffmpeg(&[
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=320x180:r=1:d=4",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        &text(&slideshow),
+    ])?;
+    open(ui, &[&slideshow], false)?;
+    let slideshow = text(&slideshow);
+    wait("slideshow reaches its end", || {
+        Ok(ui.get("path")? == slideshow.as_str()
+            && ui.get("eof-reached")? == true
+            && ui.get("pause")? == true)
+    })?;
+    let left = num(&ui.get("duration")?)? - num(&ui.get("time-pos")?)?;
+    ensure!(left > 0.25, "the last frame must start early: {left}");
+    delay(300);
+    ui.evaluate("document.activeElement?.blur()")?;
+    ui.stroke(" ", 32, Some(" "))?;
+    wait("Play starts over after a long last frame", || {
+        Ok(ui.get("pause")? == false
+            && ui.get("eof-reached")? == false
+            && num(&ui.get("time-pos")?)? < 3.0)
+    })?;
+    pass(
+        results,
+        "Play starts over when the last frame begins well before the duration",
+        json!({ "left": left }),
+    );
+    Ok(())
 }
 
 pub fn run(f: &Fixture, slot: &mut Option<Session>, results: &mut Vec<Value>) -> Result<()> {
@@ -541,5 +731,7 @@ pub fn run(f: &Fixture, slot: &mut Option<Session>, results: &mut Vec<Value>) ->
         "A confirmed replacement from an expanded folder can update the protected queue",
         json!({}),
     );
-    Ok(())
+    scrub_back_to_the_start(ui, results)?;
+    surface_presses(ui, results)?;
+    play_after_a_long_last_frame(f, ui, results)
 }

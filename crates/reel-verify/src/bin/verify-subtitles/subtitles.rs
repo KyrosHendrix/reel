@@ -905,7 +905,10 @@ pub fn run(f: &Fixture, slot: &mut Option<Session>, results: &mut Vec<Value>) ->
     let chaptered_text = text(&chaptered);
     ui.invoke(json!({ "type": "open_paths", "paths": [chaptered_text, queue_media_text], "append": false }))?;
     wait("chaptered media loaded", || {
-        Ok(ui.get("path")? == chaptered_text.as_str())
+        Ok(ui.get("path")? == chaptered_text.as_str()
+            && num(&ui.get("duration")?)? > 0.0
+            && ui.get("seekable")? == true
+            && ui.get("time-pos")?.is_number())
     })?;
     ui.mpv(json!(["set_property", "pause", true]))?;
     ui.mpv(json!(["seek", 1, "absolute+exact"]))?;
