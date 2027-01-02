@@ -138,13 +138,19 @@ cargo run --release --manifest-path crates/reel-verify/Cargo.toml --bin benchmar
 
 ### Code layout
 
-The [glossary](GLOSSARY.md) defines the project's terms. [Decision records](docs/adr) explain the choices behind the [Rust interface in a webview](docs/adr/0001-rust-interface-in-transparent-webview.md) and the [single player worker](docs/adr/0002-single-player-worker.md).
+The [glossary](GLOSSARY.md) defines the project's terms. [Decision records](docs/adr) explain the choices behind the [Rust interface in a webview](docs/adr/0001-rust-interface-in-transparent-webview.md), the [single player worker](docs/adr/0002-single-player-worker.md), and [learning intros per series](docs/adr/0003-learn-intros-per-series.md).
 
 - `crates/reel-model`: shared actions, snapshots, and preferences.
 - `src-tauri/src/main.rs`: the window, the mpv process, file dialogs, and Tauri commands.
 - `src-tauri/src/worker.rs`: the mpv pipes, the command mailbox, and the updates sent to the interface.
 - `src-tauri/src/player.rs`: playback policy, queue operations, resume rules, and saved preferences.
+- `src-tauri/src/player/queue.rs`: the saved queue, playlists, and the JSON file helpers.
+- `src-tauri/src/player/markers.rs`: the audio fingerprint, intro and credits detection, and the episodes that join the queue.
+- `src-tauri/src/player/markers/learned.rs`: the intros Reel has learned for each series and season.
+- `src-tauri/src/updates.rs`: the update check, download, and install.
+- `src-tauri/src/job.rs`: ends mpv when Reel crashes or is killed.
 - `ui/src/app.rs`: the interface, its temporary drafts, and interaction.
+- `ui/src/lib.rs`, `skip.rs`, and `title.rs`: interface logic that runs in host tests, such as shortcuts, skip prompts, and clean titles.
 - `ui/src/bridge.rs`: the binding between Rust WebAssembly and Tauri's JavaScript APIs.
 - `ui/style.css`: the compact glass layout, with no Tailwind or CSS build step.
 
