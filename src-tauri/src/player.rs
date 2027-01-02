@@ -461,6 +461,14 @@ impl<T: Transport> Player<T> {
         Ok(())
     }
 
+    fn only_audio(&self) -> bool {
+        let tracks = &self.state.track_list;
+        !tracks.is_empty()
+            && !tracks
+                .iter()
+                .any(|track| track.track_type == TrackType::Video)
+    }
+
     fn paused_by_the_end(&mut self) -> bool {
         !self.paused_by_person
             && (self.state.idle_active
@@ -820,6 +828,11 @@ impl<T: Transport> Player<T> {
             Action::RemovePlaylist { name } => self.remove_playlist(&name)?,
             Action::ExportPlaylist { .. } => {
                 return Err("Playlist export requires the native save dialog".into())
+            }
+            Action::FrameStep { .. } | Action::Screenshot
+                if !self.state.idle_active && self.only_audio() =>
+            {
+                notice = Some("This media has no picture".into());
             }
             Action::FrameStep { backwards } if !self.state.idle_active => {
                 self.transport.request(json!([if backwards {

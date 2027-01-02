@@ -1060,6 +1060,46 @@ fn queue_actions_resolve_ids_against_mpv_even_before_the_playlist_event() {
 }
 
 #[test]
+fn picture_actions_explain_themselves_for_audio_media() {
+    for (kinds, commands) in [
+        (
+            vec!["audio", "video"],
+            vec![json!(["frame-step"]), json!(["screenshot"])],
+        ),
+        (vec![], vec![json!(["frame-step"]), json!(["screenshot"])]),
+        (vec!["audio"], vec![]),
+    ] {
+        let mut p = player();
+        p.state.idle_active = false;
+        let tracks: Vec<_> = kinds
+            .iter()
+            .map(|kind| json!({"id": 1, "type": kind}))
+            .collect();
+        p.event(json!({"event":"property-change","name":"track-list","data":tracks}))
+            .unwrap();
+        let step = p.dispatch(Action::FrameStep { backwards: false }).unwrap();
+        let shot = p.dispatch(Action::Screenshot).unwrap();
+        assert_eq!(p.transport.commands, commands, "{kinds:?}");
+        if commands.is_empty() {
+            assert_eq!(step.as_deref(), Some("This media has no picture"));
+            assert_eq!(shot, step);
+        }
+    }
+    let mut idle = player();
+    idle.event(
+        json!({"event":"property-change","name":"track-list","data":[{"id": 1, "type": "audio"}]}),
+    )
+    .unwrap();
+    assert_eq!(
+        idle.dispatch(Action::FrameStep { backwards: false })
+            .unwrap(),
+        None
+    );
+    assert_eq!(idle.dispatch(Action::Screenshot).unwrap(), None);
+    assert!(idle.transport.commands.is_empty());
+}
+
+#[test]
 fn moving_a_duplicate_uses_live_ids_and_only_reorders_the_playlist() {
     let mut p = player();
     let mut entries = queue(1, 3).to_vec();
