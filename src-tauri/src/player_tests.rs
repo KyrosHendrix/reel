@@ -1911,3 +1911,17 @@ fn repeated_property_values_publish_nothing_and_leave_preferences_clean() {
     assert!(!p.dirty);
     std::fs::remove_dir_all(p.preferences_path.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn folders_add_only_video_and_audio_to_the_queue() {
+    for opened in [vec![], vec!["folder".to_string()]] {
+        let mut p = player();
+        p.initialize(opened.clone()).unwrap();
+        let filter = json!(["set_property", "directory-filter-types", "video,audio"]);
+        let commands = &p.transport.commands;
+        let filtered = commands.iter().position(|command| *command == filter);
+        let loaded = commands.iter().position(|command| command[0] == "loadfile");
+        assert!(filtered.is_some(), "{opened:?}");
+        assert!(loaded.is_none() || filtered < loaded, "{opened:?}");
+    }
+}

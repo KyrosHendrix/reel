@@ -233,6 +233,11 @@ impl<T: Transport> Player<T> {
         }
         self.set("volume", json!(self.preferences.volume))?;
         self.apply_appearance()?;
+        let _ = self.transport.request(json!([
+            "set_property",
+            "directory-filter-types",
+            "video,audio"
+        ]));
         if files.is_empty() {
             self.restore_queue()?;
         } else {
