@@ -1081,6 +1081,140 @@ fn moving_a_duplicate_uses_live_ids_and_only_reorders_the_playlist() {
 }
 
 #[test]
+fn delay_buttons_step_by_a_tenth_without_drift_and_reset() {
+    for (track, property) in [
+        (DelayTrack::Audio, "audio-delay"),
+        (DelayTrack::Subtitle, "sub-delay"),
+    ] {
+        let mut p = player();
+        let mut adjust = |adjustment| {
+            p.dispatch(Action::AdjustDelay { track, adjustment })
+                .unwrap();
+            p.transport.properties[property].clone()
+        };
+        adjust(Adjustment::Increase);
+        adjust(Adjustment::Increase);
+        assert_eq!(adjust(Adjustment::Increase), json!(0.3), "{property}");
+        assert_eq!(adjust(Adjustment::Decrease), json!(0.2), "{property}");
+        assert_eq!(adjust(Adjustment::Reset), json!(0.0), "{property}");
+    }
+}
+
+#[test]
+fn rotation_advances_from_the_live_angle_and_wraps() {
+    let mut p = player();
+    p.transport
+        .properties
+        .insert("video-rotate".into(), json!(180));
+    for (reset, angle) in [(false, 270), (false, 0), (false, 90), (true, 0)] {
+        p.dispatch(Action::RotateVideo { reset }).unwrap();
+        assert_eq!(p.transport.properties["video-rotate"], json!(angle));
+        assert_eq!(p.state.video_rotate, angle);
+    }
+}
+
+#[test]
+fn picture_and_subtitle_margin_actions_reach_mpv() {
+    let mut p = player();
+    for (action, property, value) in [
+        (Action::SetFill { fill: true }, "panscan", json!(1.0)),
+        (Action::SetFill { fill: false }, "panscan", json!(0.0)),
+        (
+            Action::SetAspectRatio {
+                ratio: AspectRatio::Square,
+            },
+            "video-aspect-override",
+            json!(1.0),
+        ),
+        (
+            Action::SetAspectRatio {
+                ratio: AspectRatio::Original,
+            },
+            "video-aspect-override",
+            json!("no"),
+        ),
+        (
+            Action::SetSubtitleMargin { value: 48.6 },
+            "sub-margin-y",
+            json!(49),
+        ),
+        (
+            Action::SetSubtitleMargin { value: -5.0 },
+            "sub-margin-y",
+            json!(0),
+        ),
+    ] {
+        p.dispatch(action.clone()).unwrap();
+        assert_eq!(p.transport.properties[property], value, "{action:?}");
+    }
+    assert!(p
+        .dispatch(Action::SetSubtitleMargin { value: f64::NAN })
+        .is_err());
+}
+
+#[test]
+fn speeds_that_cannot_play_are_rejected() {
+    let mut p = player();
+    for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(p.dispatch(Action::SetSpeed { value }).is_err(), "{value}");
+    }
+    assert!(p.transport.commands.is_empty());
+    let notice = p.dispatch(Action::SetSpeed { value: 1.5 }).unwrap();
+    assert_eq!(notice.as_deref(), Some("1.5×"));
+    assert_eq!(p.state.speed, 1.5);
+}
+
+#[test]
+fn a_screenshot_needs_open_media() {
+    let mut p = player();
+    assert_eq!(p.dispatch(Action::Screenshot).unwrap(), None);
+    assert!(p.transport.commands.is_empty());
+    p.state.idle_active = false;
+    assert!(p.dispatch(Action::Screenshot).unwrap().is_some());
+    assert_eq!(p.transport.commands, [json!(["screenshot"])]);
+}
+
+#[test]
+fn opening_a_playlist_stops_playback_only_when_some_media_is_available() {
+    let mut p = player();
+    let directory = p.preferences_path.parent().unwrap().to_owned();
+    std::fs::create_dir_all(&directory).unwrap();
+    let missing = directory.join("missing.mkv");
+    let available = directory.join("available.mkv");
+    std::fs::write(&available, "").unwrap();
+    write_json(
+        &directory.join("playlists.json"),
+        &json!({
+            "Offline": {"paths": [&missing], "active": 0},
+            "Mixed": {"paths": [&missing, &available], "active": 0},
+        }),
+    )
+    .unwrap();
+    for name in ["Offline", "Unknown"] {
+        assert!(p
+            .dispatch(Action::OpenPlaylist { name: name.into() })
+            .is_err());
+    }
+    assert!(p.transport.commands.is_empty());
+
+    p.transport.properties.insert("playlist".into(), json!([]));
+    p.dispatch(Action::OpenPlaylist {
+        name: "Mixed".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        p.transport.commands,
+        [
+            json!(["stop"]),
+            json!(["loadfile", available, "append"]),
+            json!(["playlist-play-index", 0]),
+            json!(["set_property", "pause", false]),
+        ]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn restart_uses_saved_order_and_active_occurrence_after_missing_paths() {
     let mut p = player();
     let directory = p.preferences_path.parent().unwrap().to_owned();
