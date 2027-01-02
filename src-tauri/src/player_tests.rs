@@ -428,6 +428,7 @@ fn replace_saves_resume_then_loads_media_and_subtitles_in_order() {
 #[test]
 fn append_and_subtitle_only_do_not_save_resume_or_unpause() {
     let mut p = player();
+    p.state.idle_active = false;
     set_position(&mut p, 60.0, 180.0);
     p.dispatch(Action::OpenPaths {
         paths: vec!["film.mkv".into()],
@@ -830,6 +831,7 @@ fn selecting_another_entry_updates_resume_before_switching() {
         (175.0, "delete-watch-later-config"),
     ] {
         let mut p = player();
+        p.state.idle_active = false;
         set_position(&mut p, position, 180.0);
         set_queue(&mut p, 0, 2);
         p.dispatch(Action::SelectQueue { id: 1 }).unwrap();
@@ -844,7 +846,13 @@ fn selecting_another_entry_updates_resume_before_switching() {
 fn selecting_the_current_entry_starts_it_only_when_nothing_plays() {
     for (idle, expected) in [
         (false, vec![]),
-        (true, vec![json!(["playlist-play-index", 0])]),
+        (
+            true,
+            vec![
+                json!(["playlist-play-index", 0]),
+                json!(["set_property", "pause", false]),
+            ],
+        ),
     ] {
         let mut p = player();
         set_queue(&mut p, 0, 2);
@@ -889,6 +897,31 @@ fn leaving_the_end_of_the_queue_plays_but_a_pause_is_kept() {
                 p.state.pause, paused_after,
                 "{action:?} ended: {ended} chosen: {chosen_pause:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn media_started_after_the_ended_entry_was_removed_plays_unless_paused() {
+    let add = Action::OpenPaths {
+        paths: vec!["next.wav".into()],
+        append: true,
+    };
+    for chosen_pause in [false, true] {
+        for action in [Action::SelectQueue { id: 0 }, add.clone()] {
+            let mut p = player();
+            p.state.idle_active = false;
+            set_queue(&mut p, 1, 2);
+            set_position(&mut p, 200.0, 200.0);
+            p.set("pause", json!(chosen_pause)).unwrap();
+            p.transport.properties.insert("pause".into(), json!(true));
+            p.event(json!({"event":"property-change","name":"pause","data":true}))
+                .unwrap();
+            p.dispatch(Action::RemoveQueue { id: 1 }).unwrap();
+            p.event(json!({"event":"property-change","name":"idle-active","data":true}))
+                .unwrap();
+            p.dispatch(action.clone()).unwrap();
+            assert_eq!(p.state.pause, chosen_pause, "{action:?}");
         }
     }
 }
