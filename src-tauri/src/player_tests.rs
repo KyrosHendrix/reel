@@ -1705,3 +1705,31 @@ fn repeated_property_values_publish_nothing_and_leave_preferences_clean() {
     assert!(!p.dirty);
     std::fs::remove_dir_all(p.preferences_path.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn picture_actions_explain_themselves_for_audio_media() {
+    for (kinds, commands) in [
+        (
+            vec!["audio", "video"],
+            vec![json!(["frame-step"]), json!(["screenshot"])],
+        ),
+        (vec![], vec![json!(["frame-step"]), json!(["screenshot"])]),
+        (vec!["audio"], vec![]),
+    ] {
+        let mut p = player();
+        p.state.idle_active = false;
+        let tracks: Vec<_> = kinds
+            .iter()
+            .map(|kind| json!({"id": 1, "type": kind}))
+            .collect();
+        p.event(json!({"event":"property-change","name":"track-list","data":tracks}))
+            .unwrap();
+        let step = p.dispatch(Action::FrameStep { backwards: false }).unwrap();
+        let shot = p.dispatch(Action::Screenshot).unwrap();
+        assert_eq!(p.transport.commands, commands, "{kinds:?}");
+        if commands.is_empty() {
+            assert_eq!(step.as_deref(), Some("This media has no picture"));
+            assert_eq!(shot, step);
+        }
+    }
+}
