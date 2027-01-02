@@ -604,7 +604,7 @@ fn trim_edge_separators<'a>(mut tokens: &'a [&'a str]) -> &'a [&'a str] {
 
 fn split_episode_number(text: &str) -> Option<(u32, &str)> {
     let (digits, rest) = split_leading_digits(text);
-    if !(1..=3).contains(&digits.len()) {
+    if !(1..=4).contains(&digits.len()) {
         return None;
     }
     let after_revision = rest.strip_prefix(['v', 'V']).and_then(|revision| {
@@ -629,7 +629,7 @@ fn parse_season_episode_token(token: &str) -> Option<String> {
             i += 1;
         }
         let season_digits = &token[1..i];
-        if (1..=2).contains(&season_digits.len())
+        if matches!(season_digits.len(), 1 | 2 | 4)
             && i < bytes.len()
             && bytes[i].eq_ignore_ascii_case(&b'e')
         {
@@ -669,11 +669,19 @@ fn find_tv_episode(tokens: &[&str]) -> Option<(usize, usize, String)> {
         if let Some(code) = parse_season_episode_token(token) {
             return Some((i, i + 1, code));
         }
+        let marker = i + 1 + usize::from(tokens.get(i + 1).is_some_and(|next| is_separator(next)));
+        if let Some(code) = tokens
+            .get(marker)
+            .filter(|next| next.starts_with(['e', 'E']))
+            .and_then(|next| parse_season_episode_token(&format!("{token}{next}")))
+        {
+            return Some((i, marker + 1, code));
+        }
         if i + 3 < tokens.len()
             && tokens[i].eq_ignore_ascii_case("season")
             && tokens[i + 2].eq_ignore_ascii_case("episode")
             && (1..=2).contains(&tokens[i + 1].len())
-            && (1..=3).contains(&tokens[i + 3].len())
+            && (1..=4).contains(&tokens[i + 3].len())
             && tokens[i + 1].bytes().all(|b| b.is_ascii_digit())
             && tokens[i + 3].bytes().all(|b| b.is_ascii_digit())
         {
@@ -803,6 +811,25 @@ mod tests {
             display_title("Doctor.Who.2005.S01E01.Rose.1080p.BluRay.mkv"),
             "Doctor Who (2005) · S01E01 · Rose"
         );
+    }
+
+    #[test]
+    fn standardizes_long_and_spaced_episode_codes() {
+        for (name, title) in [
+            (
+                "One.Piece.S21E1089.1080p.WEB.H264.mkv",
+                "One Piece · S21E1089",
+            ),
+            ("Show Season 21 Episode 1089.mkv", "Show · S21E1089"),
+            ("Show.S2024E05.Title.720p.mkv", "Show · S2024E05 · Title"),
+            ("Show S01 E02 Title.mkv", "Show · S01E02 · Title"),
+            ("Show.S01.E02.1080p.mkv", "Show · S01E02"),
+            ("Show - S01 - E02 - Title.mkv", "Show · S01E02 · Title"),
+            ("Show.S123E01.mkv", "Show S123E01"),
+            ("Show S01 Extras.mkv", "Show S01 Extras"),
+        ] {
+            assert_eq!(display_title(name), title, "{name}");
+        }
     }
 
     #[test]

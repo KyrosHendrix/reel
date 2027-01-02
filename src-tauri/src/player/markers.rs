@@ -24,7 +24,7 @@ const SIMILAR_BITS: u32 = 10;
 const SMOOTHING: usize = 15;
 const MIN_DENSITY: usize = 12;
 const MAX_GAP: usize = 31;
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const CREDITS_END_SLACK: f64 = 45.0;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(90);
 const RECENT_PRINTS: usize = 8;
@@ -886,6 +886,10 @@ fn digits(bytes: &[u8], at: usize, max: usize) -> Option<(u32, usize)> {
     Some((value, at + count))
 }
 
+fn is_year(number: u32, digits: usize) -> bool {
+    digits == 4 && (1900..=2099).contains(&number)
+}
+
 fn episode(stem: &str) -> Option<Episode> {
     let mut rest = stem.trim_start();
     while let Some(inner) = rest.strip_prefix('[') {
@@ -923,9 +927,13 @@ fn parse_episode(stem: &str) -> Option<Episode> {
     };
     let season_episode = |at: usize| {
         lower[at..].strip_prefix('s')?;
-        let (season, next) = digits(bytes, at + 1, 2)?;
-        lower[next..].strip_prefix('e')?;
-        let (number, _) = digits(bytes, next + 1, 3)?;
+        let (season, next) = digits(bytes, at + 1, 4)?;
+        if next - at == 4 {
+            return None;
+        }
+        let marker = separated(next);
+        lower[marker..].strip_prefix('e')?;
+        let (number, _) = digits(bytes, marker + 1, 4)?;
         Some((season, number))
     };
     let spelled_out = |at: usize| {
@@ -933,7 +941,7 @@ fn parse_episode(stem: &str) -> Option<Episode> {
         let (season, next) = digits(bytes, separated(at + "season".len()), 2)?;
         let marker = separated(next);
         lower[marker..].strip_prefix("episode")?;
-        let (number, _) = digits(bytes, separated(marker + "episode".len()), 3)?;
+        let (number, _) = digits(bytes, separated(marker + "episode".len()), 4)?;
         Some((season, number))
     };
     let crossed = |at: usize| {
@@ -963,7 +971,7 @@ fn parse_episode(stem: &str) -> Option<Episode> {
         let Some((number, digits_end)) = digits(bytes, at + 3, 4) else {
             continue;
         };
-        let year = digits_end - (at + 3) == 4 && (1900..=2099).contains(&number);
+        let year = is_year(number, digits_end - (at + 3));
         let end = if bytes.get(digits_end) == Some(&b'v') {
             digits(bytes, digits_end + 1, 2).map_or(digits_end, |(_, after)| after)
         } else {
@@ -989,7 +997,12 @@ fn parse_episode(stem: &str) -> Option<Episode> {
             if !boundary(at) {
                 continue;
             }
-            if let Some((number, _)) = digits(bytes, separated(search), 3) {
+            let start = separated(search);
+            if let Some((number, end)) = digits(bytes, start, 4) {
+                let joined = bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric());
+                if is_year(number, end - start) || (end - start == 4 && joined) {
+                    continue;
+                }
                 return Some(Episode {
                     series: series(at),
                     season: 0,
@@ -1323,6 +1336,30 @@ mod tests {
             assert_eq!(parsed(name), Some(("show".into(), 2, 1)), "{name}");
         }
         assert_eq!(parsed("Caf\u{e9} 1x07"), Some(("caf\u{e9}".into(), 1, 7)));
+        for (name, season, number) in [
+            ("Show.S21E1089.1080p.WEB", 21, 1089),
+            ("Show Season 21 Episode 1089", 21, 1089),
+            ("Show Episode 1089", 0, 1089),
+            ("Show.S2024E05.720p", 2024, 5),
+            ("Show S01 E02", 1, 2),
+            ("Show.S01.E02.1080p", 1, 2),
+            ("Show - S01 - E02 - Title", 1, 2),
+        ] {
+            assert_eq!(
+                parsed(name),
+                Some(("show".into(), season, number)),
+                "{name}"
+            );
+        }
+        for name in [
+            "Show.S123E01",
+            "Show.S01E12345",
+            "Show Episode 1080p",
+            "Show Episode 2019",
+            "Show.S01.Extras",
+        ] {
+            assert_eq!(parsed(name), None, "{name}");
+        }
     }
 
     #[test]
