@@ -398,7 +398,7 @@ fn find_tech_cutoff(tokens: &[&str]) -> usize {
     let mut cutoff = None;
     for i in 1..tokens.len() {
         let is_pair_tech = i + 1 < tokens.len() && is_tech_pair(tokens[i], tokens[i + 1]);
-        if is_unambiguous_tech_token(tokens[i])
+        if (is_unambiguous_tech_token(tokens[i]) && !is_section_number(tokens, i))
             || is_pair_tech
             || is_tag_and_not_title_word(tokens, i)
         {
@@ -409,10 +409,39 @@ fn find_tech_cutoff(tokens: &[&str]) -> usize {
     let Some(mut cutoff) = cutoff else {
         return tokens.len();
     };
-    while cutoff > 1 && is_context_release_token(tokens[cutoff - 1]) {
+    let first_tag = tokens[1..cutoff]
+        .iter()
+        .rposition(|token| !is_context_release_token(token))
+        .map_or(1, |last| last + 2);
+    if ends_with_year_or_episode(&tokens[..first_tag]) {
+        return first_tag;
+    }
+    while cutoff > first_tag && !is_capitalized_title_word(tokens, cutoff - 1) {
         cutoff -= 1;
     }
     cutoff
+}
+
+fn is_section_number(tokens: &[&str], index: usize) -> bool {
+    let is_tag = |token: &&str| {
+        is_unambiguous_tech_token(token)
+            || is_context_release_token(token)
+            || title_word(token).is_some()
+    };
+    matches!(tokens[index], "5.1" | "7.1")
+        && !is_tag(&tokens[index - 1])
+        && !tokens.get(index + 1).is_some_and(is_tag)
+        && !ends_with_year_or_episode(&tokens[..index])
+}
+
+fn is_capitalized_title_word(tokens: &[&str], index: usize) -> bool {
+    match tokens[index] {
+        "Max" | "Stan" | "Web" => true,
+        "Special" => !tokens
+            .get(index + 1)
+            .is_some_and(|next| next.eq_ignore_ascii_case("edition")),
+        _ => false,
+    }
 }
 
 fn is_tag_and_not_title_word(tokens: &[&str], index: usize) -> bool {
@@ -885,6 +914,31 @@ mod tests {
             ("Movie (2010) (Opus-1080p).mkv", "Movie (2010)"),
             ("Movie (2010) (Opus 2.0).mkv", "Movie (2010)"),
             ("Movie (2010) (1080p.x264).mkv", "Movie (2010)"),
+        ] {
+            assert_eq!(display_title(name), title, "{name}");
+        }
+    }
+
+    #[test]
+    fn keeps_title_words_next_to_release_tags() {
+        for (name, title) in [
+            ("Mad.Max.1080p.BluRay.x264.mkv", "Mad Max"),
+            ("Mad.Max.1979.1080p.mkv", "Mad Max (1979)"),
+            ("Charlottes.Web.1080p.BluRay.mkv", "Charlottes Web"),
+            (
+                "Show.S01E02.The.Special.1080p.WEB-DL.mkv",
+                "Show · S01E02 · The Special",
+            ),
+            ("Movie.Special.Edition.1080p.mkv", "Movie"),
+            ("Movie.2023.Max.WEB-DL.1080p.mkv", "Movie (2023)"),
+            ("Show.S01E01.Web.x264.mkv", "Show · S01E01"),
+            ("Movie.Name.MAX.WEB-DL.1080p.mkv", "Movie Name"),
+            ("Lecture 5.1 Introduction.mp4", "Lecture 5.1 Introduction"),
+            ("Lecture 7.1.mp4", "Lecture 7.1"),
+            ("Concert AAC 5.1.mkv", "Concert"),
+            ("Concert 5.1 FLAC.mkv", "Concert"),
+            ("Movie (2010) 5.1.mkv", "Movie (2010)"),
+            ("Show S01E02 5.1.mkv", "Show · S01E02"),
         ] {
             assert_eq!(display_title(name), title, "{name}");
         }
