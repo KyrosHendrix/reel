@@ -136,6 +136,9 @@ fn scrub_back_to_the_start(ui: &mut Session, results: &mut Vec<Value>) -> Result
         ui.truth(r##"document.querySelector("#app").dataset.chrome === "hidden""##)
     })?;
     ui.mouse(44.0, 120.0)?;
+    wait("controls wake before the scrub", || {
+        ui.truth(r##"(() => { const e = document.querySelector("#controls"); return document.querySelector("#app").dataset.chrome === "shown" && getComputedStyle(e).visibility === "visible" && e.contains(document.elementFromPoint(innerWidth / 2, document.querySelector('[role=slider][aria-label="Seek"]').getBoundingClientRect().top + 2)); })()"##)
+    })?;
     let (from, to) = (point(ui, &along(0.2))?, point(ui, &along(0.6))?);
     ui.pointer("mousePressed", from, true)?;
     ui.pointer("mouseMoved", to, true)?;
