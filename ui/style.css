@@ -44,8 +44,10 @@ kbd { border-radius: 4px; background: #ffffff12; padding: 2px 5px; font: 11px "S
 #empty { --muted: #a3a3aa; }
 #empty img { width: 72px; height: 72px; margin-bottom: 8px; }
 #empty h1 { font-size: 23px; font-weight: 600; letter-spacing: -.5px; }
-#audio { pointer-events: none; }
-#audio svg { width: 80px; height: 80px; opacity: .5; }
+#audio { --above-center: 58px; justify-content: flex-start; padding: 0; pointer-events: none; }
+#audio::before { content: ""; flex: none; height: calc(min(50%, 100% - var(--controls-bottom) - var(--controls-height) - 40px) - var(--above-center)); }
+#audio:has(~ #center-play, ~ #spinner) svg { visibility: hidden; }
+#audio svg { flex: none; width: 80px; height: 80px; opacity: .5; }
 #audio p { max-width: 75%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 18px; }
 #topbar { position: absolute; inset: 0 0 auto; height: 48px; display: flex; align-items: center; justify-content: flex-end; padding-left: max(18px, var(--controls-inset)); background: linear-gradient(#000b,transparent); }
 #topbar > span { margin-right: auto; font-weight: 600; text-shadow: 0 1px 4px #000a; }
@@ -193,6 +195,8 @@ input[type=range]:disabled { cursor: default; opacity: .4; }
 @media (max-height: 440px) {
   #empty { gap: 8px; padding-block: 40px var(--panel-bottom); }
   #empty img, #empty button.muted { display: none; }
+  #audio { --above-center: 60px; gap: 0; }
+  #audio svg { display: none; }
   #queue { top: 42px; padding: 8px; }
   #queue header { margin-bottom: 6px; }
   .video-menu .adjustment-row { padding-block: 0; }

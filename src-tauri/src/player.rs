@@ -233,9 +233,15 @@ impl<T: Transport> Player<T> {
         }
         self.set("volume", json!(self.preferences.volume))?;
         self.apply_appearance()?;
+        let _ = self.transport.request(json!([
+            "set_property",
+            "directory-filter-types",
+            "video,audio"
+        ]));
         if files.is_empty() {
             self.restore_queue()?;
         } else {
+            self.queue.protect_saved();
             self.dispatch(Action::OpenPaths {
                 paths: files,
                 append: false,
@@ -455,12 +461,21 @@ impl<T: Transport> Player<T> {
         Ok(())
     }
 
+    fn only_audio(&self) -> bool {
+        let tracks = &self.state.track_list;
+        !tracks.is_empty()
+            && !tracks
+                .iter()
+                .any(|track| track.track_type == TrackType::Video)
+    }
+
     fn paused_by_the_end(&mut self) -> bool {
         !self.paused_by_person
-            && self
-                .transport
-                .request(json!(["get_property", "eof-reached"]))
-                .is_ok_and(|ended| ended == true)
+            && (self.state.idle_active
+                || self
+                    .transport
+                    .request(json!(["get_property", "eof-reached"]))
+                    .is_ok_and(|ended| ended == true))
     }
 
     fn on_first_queue_entry(&self) -> bool {
@@ -578,6 +593,7 @@ impl<T: Transport> Player<T> {
                         self.persist_resume_before_switch()?;
                         self.queue.begin_replacement();
                     }
+                    let plays = !append || (self.state.idle_active && self.paused_by_the_end());
                     let subtitle_files = subtitles
                         .iter()
                         .map(|path| path.replace(';', r"\;"))
@@ -605,6 +621,8 @@ impl<T: Transport> Player<T> {
                     self.append_media(rest, "append-play", append)?;
                     if !append {
                         self.track_replacement()?;
+                    }
+                    if plays {
                         self.set("pause", json!(false))?;
                     }
                 }
@@ -779,11 +797,12 @@ impl<T: Transport> Player<T> {
             )?,
             Action::SelectQueue { id } => {
                 if let Some((index, is_current)) = self.queue_entry(id)? {
-                    let ended = !is_current && self.paused_by_the_end();
+                    let starts = !is_current || self.state.idle_active;
+                    let ended = starts && self.paused_by_the_end();
                     if !is_current {
                         self.persist_resume_before_switch()?;
                     }
-                    if !is_current || self.state.idle_active {
+                    if starts {
                         self.transport
                             .request(json!(["playlist-play-index", index]))?;
                     }
@@ -809,6 +828,11 @@ impl<T: Transport> Player<T> {
             Action::RemovePlaylist { name } => self.remove_playlist(&name)?,
             Action::ExportPlaylist { .. } => {
                 return Err("Playlist export requires the native save dialog".into())
+            }
+            Action::FrameStep { .. } | Action::Screenshot
+                if !self.state.idle_active && self.only_audio() =>
+            {
+                notice = Some("This media has no picture".into());
             }
             Action::FrameStep { backwards } if !self.state.idle_active => {
                 self.transport.request(json!([if backwards {

@@ -428,6 +428,7 @@ fn replace_saves_resume_then_loads_media_and_subtitles_in_order() {
 #[test]
 fn append_and_subtitle_only_do_not_save_resume_or_unpause() {
     let mut p = player();
+    p.state.idle_active = false;
     set_position(&mut p, 60.0, 180.0);
     p.dispatch(Action::OpenPaths {
         paths: vec!["film.mkv".into()],
@@ -830,6 +831,7 @@ fn selecting_another_entry_updates_resume_before_switching() {
         (175.0, "delete-watch-later-config"),
     ] {
         let mut p = player();
+        p.state.idle_active = false;
         set_position(&mut p, position, 180.0);
         set_queue(&mut p, 0, 2);
         p.dispatch(Action::SelectQueue { id: 1 }).unwrap();
@@ -844,7 +846,13 @@ fn selecting_another_entry_updates_resume_before_switching() {
 fn selecting_the_current_entry_starts_it_only_when_nothing_plays() {
     for (idle, expected) in [
         (false, vec![]),
-        (true, vec![json!(["playlist-play-index", 0])]),
+        (
+            true,
+            vec![
+                json!(["playlist-play-index", 0]),
+                json!(["set_property", "pause", false]),
+            ],
+        ),
     ] {
         let mut p = player();
         set_queue(&mut p, 0, 2);
@@ -889,6 +897,31 @@ fn leaving_the_end_of_the_queue_plays_but_a_pause_is_kept() {
                 p.state.pause, paused_after,
                 "{action:?} ended: {ended} chosen: {chosen_pause:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn media_started_after_the_ended_entry_was_removed_plays_unless_paused() {
+    let add = Action::OpenPaths {
+        paths: vec!["next.wav".into()],
+        append: true,
+    };
+    for chosen_pause in [false, true] {
+        for action in [Action::SelectQueue { id: 0 }, add.clone()] {
+            let mut p = player();
+            p.state.idle_active = false;
+            set_queue(&mut p, 1, 2);
+            set_position(&mut p, 200.0, 200.0);
+            p.set("pause", json!(chosen_pause)).unwrap();
+            p.transport.properties.insert("pause".into(), json!(true));
+            p.event(json!({"event":"property-change","name":"pause","data":true}))
+                .unwrap();
+            p.dispatch(Action::RemoveQueue { id: 1 }).unwrap();
+            p.event(json!({"event":"property-change","name":"idle-active","data":true}))
+                .unwrap();
+            p.dispatch(action.clone()).unwrap();
+            assert_eq!(p.state.pause, chosen_pause, "{action:?}");
         }
     }
 }
@@ -1027,6 +1060,46 @@ fn queue_actions_resolve_ids_against_mpv_even_before_the_playlist_event() {
 }
 
 #[test]
+fn picture_actions_explain_themselves_for_audio_media() {
+    for (kinds, commands) in [
+        (
+            vec!["audio", "video"],
+            vec![json!(["frame-step"]), json!(["screenshot"])],
+        ),
+        (vec![], vec![json!(["frame-step"]), json!(["screenshot"])]),
+        (vec!["audio"], vec![]),
+    ] {
+        let mut p = player();
+        p.state.idle_active = false;
+        let tracks: Vec<_> = kinds
+            .iter()
+            .map(|kind| json!({"id": 1, "type": kind}))
+            .collect();
+        p.event(json!({"event":"property-change","name":"track-list","data":tracks}))
+            .unwrap();
+        let step = p.dispatch(Action::FrameStep { backwards: false }).unwrap();
+        let shot = p.dispatch(Action::Screenshot).unwrap();
+        assert_eq!(p.transport.commands, commands, "{kinds:?}");
+        if commands.is_empty() {
+            assert_eq!(step.as_deref(), Some("This media has no picture"));
+            assert_eq!(shot, step);
+        }
+    }
+    let mut idle = player();
+    idle.event(
+        json!({"event":"property-change","name":"track-list","data":[{"id": 1, "type": "audio"}]}),
+    )
+    .unwrap();
+    assert_eq!(
+        idle.dispatch(Action::FrameStep { backwards: false })
+            .unwrap(),
+        None
+    );
+    assert_eq!(idle.dispatch(Action::Screenshot).unwrap(), None);
+    assert!(idle.transport.commands.is_empty());
+}
+
+#[test]
 fn moving_a_duplicate_uses_live_ids_and_only_reorders_the_playlist() {
     let mut p = player();
     let mut entries = queue(1, 3).to_vec();
@@ -1045,6 +1118,140 @@ fn moving_a_duplicate_uses_live_ids_and_only_reorders_the_playlist() {
     })
     .unwrap();
     assert_eq!(p.transport.commands, [json!(["playlist-move", 1, 3])]);
+}
+
+#[test]
+fn delay_buttons_step_by_a_tenth_without_drift_and_reset() {
+    for (track, property) in [
+        (DelayTrack::Audio, "audio-delay"),
+        (DelayTrack::Subtitle, "sub-delay"),
+    ] {
+        let mut p = player();
+        let mut adjust = |adjustment| {
+            p.dispatch(Action::AdjustDelay { track, adjustment })
+                .unwrap();
+            p.transport.properties[property].clone()
+        };
+        adjust(Adjustment::Increase);
+        adjust(Adjustment::Increase);
+        assert_eq!(adjust(Adjustment::Increase), json!(0.3), "{property}");
+        assert_eq!(adjust(Adjustment::Decrease), json!(0.2), "{property}");
+        assert_eq!(adjust(Adjustment::Reset), json!(0.0), "{property}");
+    }
+}
+
+#[test]
+fn rotation_advances_from_the_live_angle_and_wraps() {
+    let mut p = player();
+    p.transport
+        .properties
+        .insert("video-rotate".into(), json!(180));
+    for (reset, angle) in [(false, 270), (false, 0), (false, 90), (true, 0)] {
+        p.dispatch(Action::RotateVideo { reset }).unwrap();
+        assert_eq!(p.transport.properties["video-rotate"], json!(angle));
+        assert_eq!(p.state.video_rotate, angle);
+    }
+}
+
+#[test]
+fn picture_and_subtitle_margin_actions_reach_mpv() {
+    let mut p = player();
+    for (action, property, value) in [
+        (Action::SetFill { fill: true }, "panscan", json!(1.0)),
+        (Action::SetFill { fill: false }, "panscan", json!(0.0)),
+        (
+            Action::SetAspectRatio {
+                ratio: AspectRatio::Square,
+            },
+            "video-aspect-override",
+            json!(1.0),
+        ),
+        (
+            Action::SetAspectRatio {
+                ratio: AspectRatio::Original,
+            },
+            "video-aspect-override",
+            json!("no"),
+        ),
+        (
+            Action::SetSubtitleMargin { value: 48.6 },
+            "sub-margin-y",
+            json!(49),
+        ),
+        (
+            Action::SetSubtitleMargin { value: -5.0 },
+            "sub-margin-y",
+            json!(0),
+        ),
+    ] {
+        p.dispatch(action.clone()).unwrap();
+        assert_eq!(p.transport.properties[property], value, "{action:?}");
+    }
+    assert!(p
+        .dispatch(Action::SetSubtitleMargin { value: f64::NAN })
+        .is_err());
+}
+
+#[test]
+fn speeds_that_cannot_play_are_rejected() {
+    let mut p = player();
+    for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(p.dispatch(Action::SetSpeed { value }).is_err(), "{value}");
+    }
+    assert!(p.transport.commands.is_empty());
+    let notice = p.dispatch(Action::SetSpeed { value: 1.5 }).unwrap();
+    assert_eq!(notice.as_deref(), Some("1.5×"));
+    assert_eq!(p.state.speed, 1.5);
+}
+
+#[test]
+fn a_screenshot_needs_open_media() {
+    let mut p = player();
+    assert_eq!(p.dispatch(Action::Screenshot).unwrap(), None);
+    assert!(p.transport.commands.is_empty());
+    p.state.idle_active = false;
+    assert!(p.dispatch(Action::Screenshot).unwrap().is_some());
+    assert_eq!(p.transport.commands, [json!(["screenshot"])]);
+}
+
+#[test]
+fn opening_a_playlist_stops_playback_only_when_some_media_is_available() {
+    let mut p = player();
+    let directory = p.preferences_path.parent().unwrap().to_owned();
+    std::fs::create_dir_all(&directory).unwrap();
+    let missing = directory.join("missing.mkv");
+    let available = directory.join("available.mkv");
+    std::fs::write(&available, "").unwrap();
+    write_json(
+        &directory.join("playlists.json"),
+        &json!({
+            "Offline": {"paths": [&missing], "active": 0},
+            "Mixed": {"paths": [&missing, &available], "active": 0},
+        }),
+    )
+    .unwrap();
+    for name in ["Offline", "Unknown"] {
+        assert!(p
+            .dispatch(Action::OpenPlaylist { name: name.into() })
+            .is_err());
+    }
+    assert!(p.transport.commands.is_empty());
+
+    p.transport.properties.insert("playlist".into(), json!([]));
+    p.dispatch(Action::OpenPlaylist {
+        name: "Mixed".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        p.transport.commands,
+        [
+            json!(["stop"]),
+            json!(["loadfile", available, "append"]),
+            json!(["playlist-play-index", 0]),
+            json!(["set_property", "pause", false]),
+        ]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -1210,6 +1417,45 @@ fn protected_queue_waits_for_the_replacement_to_load() {
     restored.save().unwrap();
     assert_eq!(read_queue(), json!({"paths": [&child], "active": 0}));
     std::fs::remove_dir_all(queue_path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_file_opened_at_startup_replaces_the_saved_queue_only_after_it_loads() {
+    for loaded in [false, true] {
+        let initial = player();
+        let queue_path = initial.preferences_path.with_file_name("queue.json");
+        let saved = json!({"paths": [queue_path.with_file_name("offline.mkv")], "active": 0});
+        write_json(&queue_path, &saved).unwrap();
+        let opened = queue_path.with_file_name("opened.mkv");
+        let opened = opened.to_str().unwrap();
+        let mut entry = queue(0, 1)[0].clone();
+        entry.filename = opened.into();
+        let mut transport = RecordingMpv::default();
+        transport
+            .properties
+            .insert("playlist".into(), json!([entry]));
+        let mut p = Player::new(transport, initial.preferences_path);
+        p.initialize(vec![opened.into()]).unwrap();
+        p.event(json!({"event":"property-change","name":"playlist","data":[entry]}))
+            .unwrap();
+        p.event(json!({"event":"start-file","playlist_entry_id":entry.id}))
+            .unwrap();
+        p.event(if loaded {
+            json!({"event":"file-loaded"})
+        } else {
+            json!({"event":"end-file","reason":"error","playlist_entry_id":entry.id})
+        })
+        .unwrap();
+        p.save().unwrap();
+        let kept: Value = serde_json::from_slice(&std::fs::read(&queue_path).unwrap()).unwrap();
+        let expected = if loaded {
+            json!({"paths": [opened], "active": 0})
+        } else {
+            saved
+        };
+        assert_eq!(kept, expected, "loaded: {loaded}");
+        std::fs::remove_dir_all(queue_path.parent().unwrap()).unwrap();
+    }
 }
 
 #[test]
@@ -1704,4 +1950,18 @@ fn repeated_property_values_publish_nothing_and_leave_preferences_clean() {
     assert_eq!(p.revision(), revision);
     assert!(!p.dirty);
     std::fs::remove_dir_all(p.preferences_path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn folders_add_only_video_and_audio_to_the_queue() {
+    for opened in [vec![], vec!["folder".to_string()]] {
+        let mut p = player();
+        p.initialize(opened.clone()).unwrap();
+        let filter = json!(["set_property", "directory-filter-types", "video,audio"]);
+        let commands = &p.transport.commands;
+        let filtered = commands.iter().position(|command| *command == filter);
+        let loaded = commands.iter().position(|command| command[0] == "loadfile");
+        assert!(filtered.is_some(), "{opened:?}");
+        assert!(loaded.is_none() || filtered < loaded, "{opened:?}");
+    }
 }
