@@ -450,46 +450,8 @@ fn append_and_subtitle_only_do_not_save_resume_or_unpause() {
 }
 
 #[test]
-fn zero_volume_migrates_once_and_native_preferences_win_on_restart() {
+fn subtitle_appearance_reapplies_after_load_and_persists_across_restart() {
     let mut p = player();
-    p.migrate(LegacyPreferences {
-        volume: Some("0".into()),
-        remaining: Some("1".into()),
-        ..Default::default()
-    })
-    .unwrap();
-    p.save().unwrap();
-    assert_eq!(p.preferences.volume, 0.0);
-    assert!(p.preferences.remaining);
-    p.migrate(LegacyPreferences {
-        volume: Some("80".into()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(p.preferences.volume, 0.0);
-    let mut next = Player::new(RecordingMpv::default(), p.preferences_path.clone());
-    next.migrate(LegacyPreferences {
-        volume: Some("80".into()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(next.preferences.volume, 0.0);
-    assert!(next.preferences.remaining);
-    std::fs::remove_dir_all(p.preferences_path.parent().unwrap()).unwrap();
-}
-
-#[test]
-fn invalid_legacy_appearance_falls_back_and_valid_settings_reapply_after_load() {
-    let mut p = player();
-    p.migrate(LegacyPreferences {
-        subtitle_appearance: Some("{\"size\":-1}".into()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(
-        p.preferences.subtitle_appearance,
-        SubtitleAppearance::default()
-    );
     let appearance = SubtitleAppearance {
         size: 60.0,
         color: "#FFE066".into(),
@@ -512,14 +474,9 @@ fn invalid_legacy_appearance_falls_back_and_valid_settings_reapply_after_load() 
 }
 
 #[test]
-fn retired_subtitle_font_falls_back_without_discarding_saved_appearance() {
-    let mut p = player();
+fn a_retired_font_keeps_the_saved_appearance_but_invalid_values_reset_it() {
+    let p = player();
     let saved = json!({"font":"Consolas", "size":60.0, "outlineSize":3.0});
-    p.migrate(LegacyPreferences {
-        subtitle_appearance: Some(saved.to_string()),
-        ..Default::default()
-    })
-    .unwrap();
     write_json(&p.preferences_path, &json!({"subtitleAppearance": saved})).unwrap();
     let reopened = Player::new(RecordingMpv::default(), p.preferences_path.clone());
     let expected = SubtitleAppearance {
@@ -527,8 +484,30 @@ fn retired_subtitle_font_falls_back_without_discarding_saved_appearance() {
         outline_size: 3.0,
         ..Default::default()
     };
-    assert_eq!(p.view().preferences.subtitle_appearance, expected);
     assert_eq!(reopened.view().preferences.subtitle_appearance, expected);
+    write_json(
+        &p.preferences_path,
+        &json!({"subtitleAppearance": {"size": -1}}),
+    )
+    .unwrap();
+    let invalid = Player::new(RecordingMpv::default(), p.preferences_path.clone());
+    assert_eq!(
+        invalid.view().preferences.subtitle_appearance,
+        SubtitleAppearance::default()
+    );
+    std::fs::remove_dir_all(p.preferences_path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn preferences_are_saved_again_after_a_failed_save() {
+    let mut p = player();
+    std::fs::create_dir_all(&p.preferences_path).unwrap();
+    p.dispatch(Action::SetVolume { value: 25.0 }).unwrap();
+    assert!(p.save().is_err());
+    std::fs::remove_dir(&p.preferences_path).unwrap();
+    p.save().unwrap();
+    let reopened = Player::new(RecordingMpv::default(), p.preferences_path.clone());
+    assert_eq!(reopened.preferences.volume, 25.0);
     std::fs::remove_dir_all(p.preferences_path.parent().unwrap()).unwrap();
 }
 
@@ -574,23 +553,6 @@ fn changing_volume_only_unmutes_when_needed() {
             json!(["set_property", "volume", 30.0]),
         ]
     );
-}
-
-#[test]
-fn migration_applies_preferences_even_when_the_first_save_fails() {
-    let mut p = player();
-    std::fs::create_dir_all(&p.preferences_path).unwrap();
-    p.migrate(LegacyPreferences {
-        volume: Some("25".into()),
-        ..Default::default()
-    })
-    .unwrap();
-    assert!(p.save().is_err());
-    std::fs::remove_dir(&p.preferences_path).unwrap();
-    p.save().unwrap();
-    assert_eq!(p.state.volume, 25.0);
-    std::fs::remove_file(&p.preferences_path).unwrap();
-    std::fs::remove_dir(p.preferences_path.parent().unwrap()).unwrap();
 }
 
 #[test]

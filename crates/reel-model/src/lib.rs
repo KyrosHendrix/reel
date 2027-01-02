@@ -80,14 +80,6 @@ impl Default for Preferences {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyPreferences {
-    pub volume: Option<String>,
-    pub remaining: Option<String>,
-    pub subtitle_appearance: Option<String>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Track {
     pub id: i64,
@@ -142,7 +134,6 @@ pub struct PlayerState {
     pub time_pos: f64,
     pub demuxer_cache_time: f64,
     pub pause: bool,
-    #[serde(default)]
     pub eof_reached: bool,
     pub idle_active: bool,
     pub volume: f64,
@@ -156,7 +147,6 @@ pub struct PlayerState {
     pub seeking: bool,
     pub paused_for_cache: bool,
     pub video_params: Option<VideoParams>,
-    #[serde(default)]
     pub vo_configured: bool,
     pub audio_delay: f64,
     pub sub_delay: f64,
@@ -323,20 +313,14 @@ impl AspectRatio {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct View {
     pub revision: u64,
-    #[serde(default)]
     pub queue_revision: u64,
-    #[serde(default)]
     pub queue_omitted: bool,
     pub state: PlayerState,
     pub preferences: Preferences,
     pub saved_playlists: Arc<[String]>,
-    #[serde(default)]
     pub intro_range: Option<IntroRange>,
-    #[serde(default)]
     pub detected_intro: Option<IntroRange>,
-    #[serde(default)]
     pub credits_start: Option<f64>,
-    #[serde(default)]
     pub no_intro: Option<NoIntroReason>,
 }
 
@@ -511,6 +495,20 @@ pub enum Action {
         value: f64,
     },
     ToggleRemaining,
+}
+
+pub fn clock(seconds: f64) -> String {
+    let time = if seconds.is_finite() {
+        seconds.max(0.0) as u64
+    } else {
+        0
+    };
+    let (hours, minutes, seconds) = (time / 3600, time / 60 % 60, time % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 pub fn repeats(value: &Value) -> bool {

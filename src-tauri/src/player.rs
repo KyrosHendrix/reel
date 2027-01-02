@@ -64,13 +64,8 @@ pub struct Player<T> {
     queue: QueueStore,
     early_seeks: Option<EarlySeeks>,
     paused_by_person: bool,
-    migrated: bool,
     pub dirty: bool,
     pub intro_changed: bool,
-}
-
-pub fn should_resume(position: Option<f64>, duration: Option<f64>) -> bool {
-    matches!((position, duration), (Some(p), Some(d)) if d >= 120.0 && p >= 10.0 && p <= d - 10.0)
 }
 
 fn finite(value: f64) -> Result<f64, String> {
@@ -90,7 +85,6 @@ fn restore_appearance(mut appearance: SubtitleAppearance) -> Option<SubtitleAppe
 
 impl<T: Transport> Player<T> {
     pub fn new(transport: T, preferences_path: PathBuf) -> Self {
-        let migrated = preferences_path.exists();
         let mut preferences = std::fs::read(&preferences_path)
             .ok()
             .and_then(|data| serde_json::from_slice::<Preferences>(&data).ok())
@@ -117,7 +111,6 @@ impl<T: Transport> Player<T> {
             queue,
             early_seeks: None,
             paused_by_person: false,
-            migrated,
             dirty: false,
             intro_changed: false,
         }
@@ -252,32 +245,6 @@ impl<T: Transport> Player<T> {
 
     pub fn show_video(&mut self) -> Result<(), String> {
         self.set("force-window", json!("yes"))
-    }
-
-    pub fn migrate(&mut self, legacy: LegacyPreferences) -> Result<(), String> {
-        if self.migrated {
-            return Ok(());
-        }
-        if let Some(volume) = legacy
-            .volume
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-        {
-            self.preferences.volume = volume.clamp(0.0, 150.0);
-        }
-        if let Some(appearance) = legacy
-            .subtitle_appearance
-            .and_then(|v| serde_json::from_str::<SubtitleAppearance>(&v).ok())
-            .and_then(restore_appearance)
-        {
-            self.preferences.subtitle_appearance = appearance;
-        }
-        self.preferences.remaining = legacy.remaining.as_deref() == Some("1");
-        self.dirty = true;
-        self.migrated = true;
-        self.revision += 1;
-        self.set("volume", json!(self.preferences.volume))?;
-        self.apply_appearance()
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -445,7 +412,7 @@ impl<T: Transport> Player<T> {
             .request(json!(["get_property", "duration"]))
             .ok()
             .and_then(|value| value.as_f64())?;
-        Some(should_resume(Some(position), Some(duration)))
+        Some(duration >= 120.0 && position >= 10.0 && position <= duration - 10.0)
     }
 
     fn persist_resume_before_switch(&mut self) -> Result<(), String> {
@@ -972,20 +939,6 @@ fn track_property(track_type: TrackType) -> Result<&'static str, String> {
         TrackType::Sub => Ok("sid"),
         TrackType::Audio => Ok("aid"),
         TrackType::Video => Err("Cannot change the video track".into()),
-    }
-}
-
-fn clock(seconds: f64) -> String {
-    let seconds = seconds.max(0.0) as u64;
-    if seconds >= 3600 {
-        format!(
-            "{}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
-    } else {
-        format!("{}:{:02}", seconds / 60, seconds % 60)
     }
 }
 

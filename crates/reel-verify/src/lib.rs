@@ -11,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::{Message, WebSocket};
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
+const RPC_TIMEOUT: Duration = Duration::from_secs(8);
+
 pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -132,24 +134,19 @@ pub fn page_target(port: u16) -> Result<Option<String>> {
 pub struct Cdp {
     socket: WebSocket<TcpStream>,
     next: u64,
-    timeout: Duration,
 }
 
 impl Cdp {
-    pub fn connect(url: &str, timeout: Duration) -> Result<Self> {
+    pub fn connect(url: &str) -> Result<Self> {
         let address = url
             .strip_prefix("ws://")
             .and_then(|rest| rest.split('/').next())
             .with_context(|| format!("unexpected debugger URL {url}"))?;
         let stream = TcpStream::connect(address)?;
-        stream.set_read_timeout(Some(timeout))?;
+        stream.set_read_timeout(Some(RPC_TIMEOUT))?;
         let (socket, _) =
             tungstenite::client(url, stream).map_err(|error| anyhow::anyhow!("{error}"))?;
-        Ok(Self {
-            socket,
-            next: 0,
-            timeout,
-        })
+        Ok(Self { socket, next: 0 })
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -157,7 +154,7 @@ impl Cdp {
         let id = self.next;
         let command = json!({ "id": id, "method": method, "params": params });
         self.socket.send(Message::text(command.to_string()))?;
-        let end = Instant::now() + self.timeout;
+        let end = Instant::now() + RPC_TIMEOUT;
         while Instant::now() < end {
             let Message::Text(reply) = self
                 .socket
@@ -190,20 +187,14 @@ impl Cdp {
     }
 }
 
-pub struct Reply {
-    pub error: String,
-    pub data: Value,
-}
-
 pub struct Mpv {
     pipe: File,
     buffer: Vec<u8>,
     next: u64,
-    timeout: Duration,
 }
 
 impl Mpv {
-    pub fn connect(pid: u32, timeout: Duration) -> io::Result<Self> {
+    pub fn connect(pid: u32) -> io::Result<Self> {
         let pipe = OpenOptions::new()
             .read(true)
             .write(true)
@@ -212,39 +203,30 @@ impl Mpv {
             pipe,
             buffer: Vec::new(),
             next: 0,
-            timeout,
         })
     }
 
-    pub fn request(&mut self, command: Value) -> Result<Reply> {
+    pub fn call(&mut self, command: Value) -> Result<Value> {
         self.next += 1;
         let id = self.next;
         let mut line = json!({ "command": command, "request_id": id }).to_string();
         line.push('\n');
         self.pipe.write_all(line.as_bytes())?;
-        let end = Instant::now() + self.timeout;
+        let end = Instant::now() + RPC_TIMEOUT;
         loop {
             let line = self
                 .line(end)
                 .with_context(|| format!("RPC timeout: {command}"))?;
             let reply: Value = serde_json::from_slice(&line)?;
             if reply["request_id"] == id {
-                return Ok(Reply {
-                    error: reply["error"].as_str().unwrap_or_default().to_owned(),
-                    data: reply["data"].clone(),
-                });
+                ensure!(
+                    reply["error"] == "success",
+                    "{}",
+                    json!({ "command": command, "response": reply })
+                );
+                return Ok(reply["data"].clone());
             }
         }
-    }
-
-    pub fn call(&mut self, command: Value) -> Result<Value> {
-        let reply = self.request(command.clone())?;
-        ensure!(
-            reply.error == "success",
-            "{}",
-            json!({ "command": command, "response": { "error": reply.error, "data": reply.data } })
-        );
-        Ok(reply.data)
     }
 
     pub fn get(&mut self, name: &str) -> Result<Value> {

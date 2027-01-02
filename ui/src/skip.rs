@@ -12,6 +12,11 @@ pub struct SkipPrompt {
     pub target: SkipTarget,
 }
 
+const NEXT_EPISODE: SkipPrompt = SkipPrompt {
+    label: "Next episode",
+    target: SkipTarget::NextEpisode,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SegmentKind {
     Recap,
@@ -58,10 +63,7 @@ pub fn active_skip_with_markers(
         .credits_start
         .filter(|&start| start > 0.0 && start < state.duration && time >= start)
         .filter(|_| has_next_episode(state))
-        .map(|_| SkipPrompt {
-            label: "Next episode",
-            target: SkipTarget::NextEpisode,
-        })
+        .map(|_| NEXT_EPISODE)
 }
 
 pub(crate) fn has_labeled_intro(state: &PlayerState) -> bool {
@@ -92,48 +94,21 @@ fn segment_at(state: &PlayerState, time: f64) -> Option<(SegmentKind, ChapterAt<
 
 fn chapter_prompt(state: &PlayerState, time: f64, saved_intro: bool) -> Option<SkipPrompt> {
     let (kind, chapter) = segment_at(state, time)?;
-    let next_start = chapter.next_start;
-    match kind {
-        SegmentKind::Recap => next_start.map(|next| SkipPrompt {
-            label: "Skip recap",
+    let label = match kind {
+        SegmentKind::Intro if saved_intro => return None,
+        SegmentKind::Recap => "Skip recap",
+        SegmentKind::Intro => "Skip intro",
+        SegmentKind::Credits => "Skip credits",
+        SegmentKind::Preview => "Skip preview",
+    };
+    if let Some(next) = chapter.next_start {
+        return Some(SkipPrompt {
+            label,
             target: SkipTarget::Seek(next),
-        }),
-        SegmentKind::Intro if !saved_intro => next_start.map(|next| SkipPrompt {
-            label: "Skip intro",
-            target: SkipTarget::Seek(next),
-        }),
-        SegmentKind::Intro => None,
-        SegmentKind::Credits => {
-            if let Some(next) = next_start {
-                Some(SkipPrompt {
-                    label: "Skip credits",
-                    target: SkipTarget::Seek(next),
-                })
-            } else if has_next_episode(state) {
-                Some(SkipPrompt {
-                    label: "Next episode",
-                    target: SkipTarget::NextEpisode,
-                })
-            } else {
-                None
-            }
-        }
-        SegmentKind::Preview => {
-            if let Some(next) = next_start {
-                Some(SkipPrompt {
-                    label: "Skip preview",
-                    target: SkipTarget::Seek(next),
-                })
-            } else if has_next_episode(state) {
-                Some(SkipPrompt {
-                    label: "Next episode",
-                    target: SkipTarget::NextEpisode,
-                })
-            } else {
-                None
-            }
-        }
+        });
     }
+    (matches!(kind, SegmentKind::Credits | SegmentKind::Preview) && has_next_episode(state))
+        .then_some(NEXT_EPISODE)
 }
 
 pub fn intro_from_current_chapter(state: &PlayerState, time: f64) -> Option<IntroRange> {
@@ -191,9 +166,6 @@ fn classify_chapter(
     has_next_chapter: bool,
 ) -> Option<SegmentKind> {
     let normalized = normalize_chapter_title(raw_title);
-    if normalized.is_empty() {
-        return None;
-    }
     let s = normalized.as_str();
 
     let is_recap = matches!(
@@ -280,11 +252,7 @@ fn classify_chapter(
             | "sneak peek"
     ) || s.starts_with("next time on ")
         || (s == "teaser" && start >= duration * 0.6);
-    if is_preview {
-        return Some(SegmentKind::Preview);
-    }
-
-    None
+    is_preview.then_some(SegmentKind::Preview)
 }
 
 fn normalize_chapter_title(raw: &str) -> String {
@@ -343,14 +311,7 @@ fn strip_leading_chapter_prefix(input: &str) -> String {
     if digit_end > 0 && digit_end <= 3 {
         let after = &s[digit_end..];
         let trimmed = after.trim_start();
-        if let Some(rest) = trimmed
-            .strip_prefix('.')
-            .or_else(|| trimmed.strip_prefix(':'))
-            .or_else(|| trimmed.strip_prefix('-'))
-            .or_else(|| trimmed.strip_prefix('–'))
-            .or_else(|| trimmed.strip_prefix('—'))
-            .or_else(|| trimmed.strip_prefix(')'))
-        {
+        if let Some(rest) = trimmed.strip_prefix(['.', ':', '-', '–', '—', ')']) {
             let rest = rest.trim_start();
             if !rest.is_empty() {
                 return rest.to_owned();

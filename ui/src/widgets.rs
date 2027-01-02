@@ -91,7 +91,7 @@ pub fn slider(props: &SliderProps) -> Html {
     let commit = props.oncommit.clone();
     let percent = ((props.value - props.min) / (props.max - props.min) * 100.0).clamp(0.0, 100.0);
     html! {
-        <input type="range" role="slider" data-slot="slider" aria-label={props.label.clone()}
+        <input type="range" role="slider" aria-label={props.label.clone()}
             aria-valuetext={props.text.clone()} min={props.min.to_string()} max={props.max.to_string()}
             step={props.step.to_string()} value={props.value.to_string()} disabled={props.disabled}
             style={format!("--fill:{percent}%")}

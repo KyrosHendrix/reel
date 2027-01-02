@@ -216,14 +216,9 @@ pub fn run(f: &Fixture, slot: &mut Option<Session>, results: &mut Vec<Value>) ->
         "all appearance settings reach the native mpv process through UI interaction",
         json!({ "actual": actual }),
     );
-    let internal = |action: Value| {
-        format!(r#"window.__TAURI_INTERNALS__.invoke("player_action", {{ action: {action} }})"#)
-    };
-    s.evaluate(&internal(
-        json!({ "type": "set_subtitle_margin", "value": 51 }),
-    ))?;
+    s.invoke(json!({ "type": "set_subtitle_margin", "value": 51 }))?;
     expect_same(&s.get("sub-margin-y")?, json!(51), "sub-margin-y")?;
-    s.evaluate(&internal(json!({ "type": "set_volume", "value": 37 })))?;
+    s.invoke(json!({ "type": "set_volume", "value": 37 }))?;
     wait("semantic volume action reaches mpv", || {
         s.is("volume", &json!(37))
     })?;
@@ -232,7 +227,7 @@ pub fn run(f: &Fixture, slot: &mut Option<Session>, results: &mut Vec<Value>) ->
     ensure!(view["preferences"]["remaining"].is_boolean(), "{view}");
     expect_same(&view["state"]["volume"], json!(37), "snapshot volume")?;
     expect_same(&view["preferences"]["volume"], json!(37), "saved volume")?;
-    s.evaluate(&internal(json!({ "type": "toggle_remaining" })))?;
+    s.invoke(json!({ "type": "toggle_remaining" }))?;
     ensure!(
         s.truth(r#"window.__TAURI_INTERNALS__.invoke("player_action", {action:{type:"set_speed",value:-1}}).then(() => false, () => true)"#)?,
         "Rust rejects invalid playback speed"
@@ -242,17 +237,16 @@ pub fn run(f: &Fixture, slot: &mut Option<Session>, results: &mut Vec<Value>) ->
         "semantic IPC updates native state and rejects invalid actions",
         json!({}),
     );
-    let bounds = s.evaluate(r#"(() => { const p=document.querySelector("[data-slot=popover-content]"); const r=p.getBoundingClientRect(); return {width:r.width,height:r.height,scrollHeight:p.scrollHeight,clientHeight:p.clientHeight,overlay:!!document.querySelector("[data-slot=dialog-overlay]")}; })()"#)?;
+    let bounds = s.evaluate(r##"(() => { const p=document.querySelector("#appearance"); const r=p.getBoundingClientRect(); return {width:r.width,height:r.height,scrollHeight:p.scrollHeight,clientHeight:p.clientHeight}; })()"##)?;
     expect_same(&bounds["width"], json!(300), "popover width")?;
     ensure!(
         num(&bounds["height"])? < 360.0
-            && num(&bounds["scrollHeight"])? <= num(&bounds["clientHeight"])?
-            && bounds["overlay"] == false,
+            && num(&bounds["scrollHeight"])? <= num(&bounds["clientHeight"])?,
         "{bounds}"
     );
     record(
         results,
-        "appearance uses a compact 300px popover without scrolling or a modal overlay",
+        "appearance uses a compact 300px popover without scrolling",
         json!({ "bounds": bounds }),
     );
     delay(300);

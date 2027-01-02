@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -29,7 +30,7 @@ const CREDITS_END_SLACK: f64 = 45.0;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(90);
 const RECENT_PRINTS: usize = 8;
 
-pub const VIDEO_EXTENSIONS: &[&str] = &[
+const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "webm", "mov", "ts", "wmv", "mpg", "mpeg", "flv",
 ];
 
@@ -513,11 +514,7 @@ fn decode(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000 | 0x0000_4000);
-    }
+    command.creation_flags(0x0800_0000 | 0x0000_4000);
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     crate::job::kill_with_reel(&child);
     let received = Arc::new(AtomicUsize::new(0));
