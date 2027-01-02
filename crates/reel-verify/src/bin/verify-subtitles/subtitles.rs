@@ -850,8 +850,13 @@ pub fn run(f: &Fixture, slot: &mut Option<Session>, results: &mut Vec<Value>) ->
         "Space must not press a button focused by a click",
     )?;
     ui.click(REMAINING, None)?;
-    ui.evaluate("document.activeElement?.blur()")?;
     ui.mouse(120.0, 220.0)?;
+    wait(
+        "controls auto-hide while a clicked button keeps focus",
+        || chrome(ui, "hidden"),
+    )?;
+    ui.evaluate("document.activeElement?.blur()")?;
+    ui.mouse(140.0, 220.0)?;
     ui.stroke("m", 77, Some("m"))?;
     wait("mute shortcut works after center resume", || {
         Ok(ui.get("mute")? == true)

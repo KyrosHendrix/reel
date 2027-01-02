@@ -911,6 +911,8 @@ impl Component for App {
             Msg::Tick => {
                 let busy = if self.cinema {
                     "#cinema-toggle:hover"
+                } else if self.pointer.get() {
+                    "[data-player-chrome]:hover, [data-player-chrome] input:not([type=range]):focus"
                 } else {
                     "[data-player-chrome]:hover, [data-player-chrome]:not(#center-play):focus-within, #center-play :focus-visible"
                 };
