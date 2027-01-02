@@ -198,7 +198,13 @@ fn classify_chapter(
 
     let is_recap = matches!(
         s,
-        "recap" | "previously" | "last time" | "story so far" | "the story so far"
+        "recap"
+            | "previously"
+            | "previously on"
+            | "last time"
+            | "last time on"
+            | "story so far"
+            | "the story so far"
     ) || s.starts_with("previously on ")
         || s.starts_with("last time on ");
     if is_recap {
@@ -267,6 +273,7 @@ fn classify_chapter(
         s,
         "preview"
             | "next time"
+            | "next time on"
             | "next episode"
             | "next episode preview"
             | "coming up"
@@ -286,7 +293,7 @@ fn normalize_chapter_title(raw: &str) -> String {
     let spaced: String = text
         .chars()
         .map(|c| {
-            if matches!(c, '_' | '.' | '-' | '–' | '—' | ':' | '/') {
+            if matches!(c, '_' | '.' | '…' | '-' | '–' | '—' | ':' | '/') {
                 ' '
             } else {
                 c
@@ -489,6 +496,39 @@ mod tests {
                 label: "Next episode",
                 target: SkipTarget::NextEpisode,
             })
+        );
+    }
+
+    #[test]
+    fn chapter_titles_that_trail_off_keep_their_prompts() {
+        for (title, label) in [
+            ("Previously on...", "Skip recap"),
+            ("Previously on…", "Skip recap"),
+            ("Previously…", "Skip recap"),
+            ("Last time on...", "Skip recap"),
+            ("Intro…", "Skip intro"),
+        ] {
+            let state = state_with(
+                vec![chapter(0.0, title), chapter(45.0, "Act 1")],
+                2580.0,
+                1,
+                0,
+            );
+            assert_eq!(
+                active_skip(&state, 10.0).map(|prompt| prompt.label),
+                Some(label),
+                "{title}"
+            );
+        }
+        let state = state_with(
+            vec![chapter(0.0, "Act 1"), chapter(2520.0, "Next time on…")],
+            2580.0,
+            2,
+            0,
+        );
+        assert_eq!(
+            active_skip(&state, 2530.0).map(|prompt| prompt.target),
+            Some(SkipTarget::NextEpisode)
         );
     }
 
