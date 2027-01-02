@@ -457,10 +457,11 @@ impl<T: Transport> Player<T> {
 
     fn paused_by_the_end(&mut self) -> bool {
         !self.paused_by_person
-            && self
-                .transport
-                .request(json!(["get_property", "eof-reached"]))
-                .is_ok_and(|ended| ended == true)
+            && (self.state.idle_active
+                || self
+                    .transport
+                    .request(json!(["get_property", "eof-reached"]))
+                    .is_ok_and(|ended| ended == true))
     }
 
     fn on_first_queue_entry(&self) -> bool {
@@ -578,6 +579,7 @@ impl<T: Transport> Player<T> {
                         self.persist_resume_before_switch()?;
                         self.queue.begin_replacement();
                     }
+                    let plays = !append || (self.state.idle_active && self.paused_by_the_end());
                     let subtitle_files = subtitles
                         .iter()
                         .map(|path| path.replace(';', r"\;"))
@@ -605,6 +607,8 @@ impl<T: Transport> Player<T> {
                     self.append_media(rest, "append-play", append)?;
                     if !append {
                         self.track_replacement()?;
+                    }
+                    if plays {
                         self.set("pause", json!(false))?;
                     }
                 }
@@ -779,11 +783,12 @@ impl<T: Transport> Player<T> {
             )?,
             Action::SelectQueue { id } => {
                 if let Some((index, is_current)) = self.queue_entry(id)? {
-                    let ended = !is_current && self.paused_by_the_end();
+                    let starts = !is_current || self.state.idle_active;
+                    let ended = starts && self.paused_by_the_end();
                     if !is_current {
                         self.persist_resume_before_switch()?;
                     }
-                    if !is_current || self.state.idle_active {
+                    if starts {
                         self.transport
                             .request(json!(["playlist-play-index", index]))?;
                     }
