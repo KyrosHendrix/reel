@@ -66,13 +66,11 @@ impl Session {
 
     fn attach(app: &Child, port: u16, features: bool, expected: &str) -> Result<(Cdp, Mpv)> {
         let url = until("native WebView2 debugging endpoint", || page_target(port))?;
-        let mut cdp = Cdp::connect(&url, Duration::from_secs(8))?;
+        let mut cdp = Cdp::connect(&url)?;
         wait("bundled Rust frontend", || {
             Ok(cdp.evaluate(r##"Boolean(document.querySelector("#controls"))"##)? == true)
         })?;
-        let mut mpv = until("mpv control pipe", || {
-            Ok(Mpv::connect(app.id(), Duration::from_secs(8)).ok())
-        })?;
+        let mut mpv = until("mpv control pipe", || Ok(Mpv::connect(app.id()).ok()))?;
         wait("mpv loads the expected media", || {
             Ok(mpv.get("path")? == expected && num(&mpv.get("duration")?)? > 0.0)
         })?;

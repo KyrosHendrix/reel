@@ -37,20 +37,6 @@ pub fn no_intro_note(view: &View) -> Option<&'static str> {
     })
 }
 
-pub fn clock(seconds: f64) -> String {
-    let time = if seconds.is_finite() {
-        seconds.max(0.0) as u64
-    } else {
-        0
-    };
-    let (hours, minutes, seconds) = (time / 3600, time / 60 % 60, time % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
-    }
-}
-
 pub fn file_name(path: &str) -> String {
     let file = path
         .contains("://")
@@ -329,13 +315,8 @@ impl PointerWake {
         hidden_to_shown
     }
 
-    pub fn hide(&mut self) -> bool {
-        if self.visible {
-            self.visible = false;
-            true
-        } else {
-            false
-        }
+    pub fn hide(&mut self) {
+        self.visible = false;
     }
 }
 
@@ -439,7 +420,7 @@ mod tests {
     }
 
     use super::*;
-    use reel_model::PlayerState;
+    use reel_model::{clock, PlayerState};
     use serde_json::json;
 
     #[test]
@@ -796,7 +777,7 @@ mod tests {
         assert_eq!(renders, 0, "visible pointer moves must not re-render");
         assert_eq!(state.last_wake(), 200.0, "wake clock still advances");
 
-        assert!(state.hide(), "hiding visible chrome is a visible change");
+        state.hide();
         assert!(!state.is_visible());
         assert!(state.wake(300.0), "hidden-to-shown must render immediately");
         assert!(state.is_visible());

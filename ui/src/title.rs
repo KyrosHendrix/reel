@@ -205,11 +205,9 @@ pub fn display_title(raw: &str) -> String {
         strip_trailing_release_group(&mut tokens, dot_separated);
     }
 
-    let formatted = format_tv_episode(&tokens)
+    let result = format_tv_episode(&tokens)
         .or_else(|| format_anime_episode(&tokens))
         .unwrap_or_else(|| format_plain_or_movie(&tokens));
-
-    let result = collapse_spaces(&formatted);
     if result.is_empty() {
         fallback.to_owned()
     } else {
@@ -223,12 +221,7 @@ pub(crate) fn has_media_extension(name: &str) -> bool {
 
 fn strip_media_extension(name: &str) -> &str {
     if let Some((stem, ext)) = name.rsplit_once('.') {
-        if !stem.is_empty()
-            && !ext.is_empty()
-            && ext.len() <= 6
-            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-            && MEDIA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
-        {
+        if !stem.is_empty() && MEDIA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
             return stem;
         }
     }
@@ -264,15 +257,9 @@ fn strip_bracket_noise(input: &str) -> String {
                 if ch == '(' {
                     let trimmed = inner.trim();
                     if is_year(trimmed) {
-                        out.push(' ');
-                        out.push('(');
-                        out.push_str(trimmed);
-                        out.push(')');
-                        out.push(' ');
+                        out.push_str(&format!(" ({trimmed}) "));
                     } else if !is_paren_noise(trimmed) {
-                        out.push('(');
-                        out.push_str(inner);
-                        out.push(')');
+                        out.push_str(&format!("({inner})"));
                     } else {
                         out.push(' ');
                     }
@@ -395,18 +382,11 @@ fn is_roman_numeral(token: &str) -> bool {
 }
 
 fn find_tech_cutoff(tokens: &[&str]) -> usize {
-    let mut cutoff = None;
-    for i in 1..tokens.len() {
-        let is_pair_tech = i + 1 < tokens.len() && is_tech_pair(tokens[i], tokens[i + 1]);
-        if is_unambiguous_tech_token(tokens[i])
-            || is_pair_tech
+    let Some(mut cutoff) = (1..tokens.len()).find(|&i| {
+        is_unambiguous_tech_token(tokens[i])
+            || (i + 1 < tokens.len() && is_tech_pair(tokens[i], tokens[i + 1]))
             || is_tag_and_not_title_word(tokens, i)
-        {
-            cutoff = Some(i);
-            break;
-        }
-    }
-    let Some(mut cutoff) = cutoff else {
+    }) else {
         return tokens.len();
     };
     while cutoff > 1 && is_context_release_token(tokens[cutoff - 1]) {
@@ -442,9 +422,10 @@ fn is_tag_and_not_title_word(tokens: &[&str], index: usize) -> bool {
                 .iter()
                 .any(|source| token.eq_ignore_ascii_case(source))
         });
-        starts_with_channel_count(after)
+        starts_with_joined(after, ".", CHANNEL_COUNTS)
             || (follows_source && before.len() > 1)
-            || ((follows_tag || starts_with_video_codec(after)) && follows_year_or_episode())
+            || ((follows_tag || starts_with_joined(after, "", VIDEO_CODECS))
+                && follows_year_or_episode())
     }
 }
 
@@ -466,14 +447,6 @@ fn ends_with_year_or_episode(tokens: &[&str]) -> bool {
         || (before.len() >= 2
             && is_separator(before[before.len() - 1])
             && parse_anime_episode_number(last).is_some())
-}
-
-fn starts_with_channel_count(tokens: &[&str]) -> bool {
-    starts_with_joined(tokens, ".", CHANNEL_COUNTS)
-}
-
-fn starts_with_video_codec(tokens: &[&str]) -> bool {
-    starts_with_joined(tokens, "", VIDEO_CODECS)
 }
 
 fn starts_with_joined(tokens: &[&str], separator: &str, known: &[&str]) -> bool {
@@ -522,11 +495,7 @@ fn is_tech_pair(first: &str, second: &str) -> bool {
 }
 
 fn is_unambiguous_tech_token(token: &str) -> bool {
-    let trimmed = trim_punctuation(token);
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trim_punctuation(token).to_ascii_lowercase();
     if TECH_TOKENS.contains(&lower.as_str()) || is_dimensions(&lower) {
         return true;
     }
@@ -539,11 +508,7 @@ fn is_unambiguous_tech_token(token: &str) -> bool {
 }
 
 fn is_context_release_token(token: &str) -> bool {
-    let trimmed = trim_punctuation(token);
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trim_punctuation(token).to_ascii_lowercase();
     CONTEXT_RELEASE_TOKENS.contains(&lower.as_str())
 }
 
@@ -584,22 +549,12 @@ fn is_separator(token: &str) -> bool {
             .all(|c| matches!(c, '-' | '–' | '—' | '·' | '|' | ':' | '/'))
 }
 
-fn trim_edge_separators<'a>(mut tokens: &'a [&'a str]) -> &'a [&'a str] {
-    while let Some(&first) = tokens.first() {
-        if is_separator(first) {
-            tokens = &tokens[1..];
-        } else {
-            break;
-        }
+fn trim_edge_separators<'a>(tokens: &'a [&'a str]) -> &'a [&'a str] {
+    let word = |token: &&str| !is_separator(token);
+    match (tokens.iter().position(word), tokens.iter().rposition(word)) {
+        (Some(first), Some(last)) => &tokens[first..=last],
+        _ => &[],
     }
-    while let Some(&last) = tokens.last() {
-        if is_separator(last) {
-            tokens = &tokens[..tokens.len() - 1];
-        } else {
-            break;
-        }
-    }
-    tokens
 }
 
 fn split_episode_number(text: &str) -> Option<(u32, &str)> {
@@ -753,9 +708,6 @@ fn format_anime_episode(tokens: &[&str]) -> Option<String> {
 
 fn format_plain_or_movie(tokens: &[&str]) -> String {
     let tokens = trim_edge_separators(tokens);
-    if tokens.is_empty() {
-        return String::new();
-    }
     if tokens.len() >= 2 {
         if let Some(year) = unwrap_year(tokens[tokens.len() - 1]) {
             let title_tokens = trim_edge_separators(&tokens[..tokens.len() - 1]);
@@ -765,10 +717,6 @@ fn format_plain_or_movie(tokens: &[&str]) -> String {
         }
     }
     tokens.join(" ")
-}
-
-fn collapse_spaces(input: &str) -> String {
-    input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

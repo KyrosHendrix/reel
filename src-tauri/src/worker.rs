@@ -1,6 +1,5 @@
 use crate::player::{
-    self, markers::Analyzer, Action, LegacyPreferences, PlaybackProgress, Player, QueueEntry,
-    Transport, View,
+    self, markers::Analyzer, Action, PlaybackProgress, Player, QueueEntry, Transport, View,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -102,7 +101,7 @@ pub fn pump_events(mut conn: Conn, sender: mpsc::SyncSender<Work>) {
 pub type Reply = mpsc::Sender<Result<View, String>>;
 
 pub enum Work {
-    Snapshot(LegacyPreferences, Reply),
+    Snapshot(Reply),
     Action(Action, Reply),
     Event(Value),
     ExportPlaylist(Option<String>, Option<PathBuf>, Reply),
@@ -215,11 +214,7 @@ pub fn run_player<T: Transport>(
         });
         let settled = matches!(work, Err(mpsc::RecvTimeoutError::Timeout));
         match work {
-            Ok(Work::Snapshot(legacy, reply)) => {
-                if let Err(error) = player.migrate(legacy) {
-                    publisher.notice(format!("Could not import player preferences: {error}"));
-                }
-                save(&mut player, &publisher, &mut save_failed);
+            Ok(Work::Snapshot(reply)) => {
                 let _ = reply.send(Ok(publisher.publish(&player)));
             }
             Ok(Work::Action(action, reply)) => {
@@ -437,9 +432,7 @@ mod tests {
                     settle();
                 }
                 let (reply, answer) = mpsc::channel();
-                sender
-                    .send(Work::Snapshot(LegacyPreferences::default(), reply))
-                    .unwrap();
+                sender.send(Work::Snapshot(reply)).unwrap();
                 let view = answer.recv().unwrap().unwrap();
                 assert!(!view.queue_omitted && view.state.playlist.len() == 1);
             },

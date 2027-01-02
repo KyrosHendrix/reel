@@ -5,7 +5,7 @@ mod player;
 mod updates;
 mod worker;
 
-use player::{Action, LegacyPreferences, Player, Transport, View};
+use player::{Action, Player, Transport, View};
 use serde_json::json;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -332,14 +332,8 @@ async fn player_action(
 }
 
 #[tauri::command]
-async fn player_snapshot(
-    engine: State<'_, Engine>,
-    legacy_preferences: Option<LegacyPreferences>,
-) -> Result<View, String> {
-    request(engine.sender.clone(), move |reply| {
-        Work::Snapshot(legacy_preferences.unwrap_or_default(), reply)
-    })
-    .await
+async fn player_snapshot(engine: State<'_, Engine>) -> Result<View, String> {
+    request(engine.sender.clone(), Work::Snapshot).await
 }
 
 fn main() {

@@ -10,13 +10,14 @@ use futures_util::{
 use gloo::{
     events::{EventListener, EventListenerOptions},
     timers::callback::{Interval, Timeout},
+    utils::{document, window},
 };
 use reel_model::{
-    Action, Adjustment, AspectRatio, Chapter, DelayTrack, IntroRange, PlaybackProgress, QueueEntry,
-    SubtitleAppearance, TrackType, View,
+    clock, Action, Adjustment, AspectRatio, Chapter, DelayTrack, IntroRange, PlaybackProgress,
+    QueueEntry, SubtitleAppearance, TrackType, View,
 };
 use reel_ui::{
-    accept_revision, active_skip_with_markers, browser_command, clock, display_title, file_name,
+    accept_revision, active_skip_with_markers, browser_command, display_title, file_name,
     intro_from_current_chapter, no_intro_note, pasted_paths, queue_tooltip, record_progress,
     repeat_label, repeats_while_held, replaces_preview, shift_after_growth, shortcut, Markers,
     PointerWake, QueueScroll, Scrub, Shortcut, SkipPrompt, SkipTarget, SurfacePress, WheelVolume,
@@ -136,14 +137,18 @@ pub struct App {
     resize_observer: web_sys::ResizeObserver,
 }
 
-fn document() -> web_sys::Document {
-    gloo::utils::document()
-}
-fn window() -> web_sys::Window {
-    gloo::utils::window()
-}
 fn target_element(event: &web_sys::Event) -> Option<Element> {
     event.target().and_then(|t| t.dyn_into().ok())
+}
+fn blur_clicked_button(event: &MouseEvent) {
+    if event.detail() != 0 {
+        if let Some(button) = target_element(event)
+            .and_then(|target| target.closest("button").ok().flatten())
+            .and_then(|button| button.dyn_into::<HtmlElement>().ok())
+        {
+            let _ = button.blur();
+        }
+    }
 }
 fn controls_margin() -> Option<f64> {
     let controls = document().get_element_by_id("controls")?;
@@ -401,17 +406,13 @@ impl App {
         let link = ctx.link().clone();
         spawn_local(async move {
             let result = async {
-                let method = if pin { "isAlwaysOnTop" } else { "isFullscreen" };
-                let value = !bridge::window::<bool>(method, json!([])).await?;
-                bridge::window::<()>(
-                    if pin {
-                        "setAlwaysOnTop"
-                    } else {
-                        "setFullscreen"
-                    },
-                    json!([value]),
-                )
-                .await?;
+                let (read, write) = if pin {
+                    ("isAlwaysOnTop", "setAlwaysOnTop")
+                } else {
+                    ("isFullscreen", "setFullscreen")
+                };
+                let value = !bridge::window::<bool>(read, json!([])).await?;
+                bridge::window::<()>(write, json!([value])).await?;
                 Ok::<_, String>(value)
             }
             .await;
@@ -1135,28 +1136,14 @@ impl Component for App {
             .then_some(Msg::ClosePanel)
         });
         let toggle_center = ctx.link().callback(|event: MouseEvent| {
-            if event.detail() != 0 {
-                if let Some(button) = target_element(&event)
-                    .and_then(|target| target.closest("button").ok().flatten())
-                    .and_then(|button| button.dyn_into::<HtmlElement>().ok())
-                {
-                    let _ = button.blur();
-                }
-            }
+            blur_clicked_button(&event);
             Msg::Action(Action::TogglePause)
         });
         let skip_prompt = self.skip_prompt();
         let skip_action = skip_prompt.map(|prompt| {
             let duration = state.duration;
             ctx.link().callback(move |event: MouseEvent| {
-                if event.detail() != 0 {
-                    if let Some(button) = target_element(&event)
-                        .and_then(|target| target.closest("button").ok().flatten())
-                        .and_then(|button| button.dyn_into::<HtmlElement>().ok())
-                    {
-                        let _ = button.blur();
-                    }
-                }
+                blur_clicked_button(&event);
                 match prompt.target {
                     SkipTarget::Seek(position) => Msg::Action(Action::Seek {
                         fraction: ((position + 0.05) / duration).clamp(0.0, 1.0),
@@ -1865,7 +1852,7 @@ impl App {
     fn appearance_view(&self, ctx: &Context<Self>) -> Html {
         let value = self.appearance_value();
         html! {
-            <section id="appearance" class="glass menu" data-slot="popover-content" role="dialog" aria-labelledby="subtitle-appearance-title" aria-describedby="subtitle-appearance-description" data-player-chrome="">
+            <section id="appearance" class="glass menu" role="dialog" aria-labelledby="subtitle-appearance-title" aria-describedby="subtitle-appearance-description" data-player-chrome="">
                 <header><h2 id="subtitle-appearance-title">{"Subtitle appearance"}</h2>
                     <IconButton label="Close subtitle appearance" icon="x" onclick={ctx.link().callback(|_| Msg::ClosePanel)}/>
                 </header>

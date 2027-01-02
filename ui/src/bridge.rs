@@ -1,4 +1,4 @@
-use reel_model::{Action, LegacyPreferences, Track, View};
+use reel_model::{Action, Track, View};
 use serde::{de::DeserializeOwned, Serialize};
 use wasm_bindgen::{prelude::*, JsCast};
 use yew::Callback;
@@ -68,21 +68,7 @@ pub async fn action(action: &Action) -> Result<View, String> {
 }
 
 pub async fn snapshot() -> Result<View, String> {
-    let read = |key| {
-        web_sys::window()
-            .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item(key).ok().flatten())
-    };
-    let legacy = LegacyPreferences {
-        volume: read("volume"),
-        remaining: read("remaining"),
-        subtitle_appearance: read("subtitle-appearance"),
-    };
-    call(
-        "player_snapshot",
-        serde_json::json!({ "legacyPreferences": legacy }),
-    )
-    .await
+    call("player_snapshot", serde_json::json!({})).await
 }
 
 pub async fn window<T: DeserializeOwned>(method: &str, args: impl Serialize) -> Result<T, String> {
