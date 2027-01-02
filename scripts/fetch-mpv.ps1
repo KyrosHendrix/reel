@@ -10,11 +10,10 @@ $archive = Join-Path ([IO.Path]::GetTempPath()) $asset.name
 try {
     curl.exe -fsSL -o $archive $asset.browser_download_url
     if ($LASTEXITCODE -ne 0) { throw "Could not download $($asset.name) (curl exit code $LASTEXITCODE)" }
-    if ($asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
-        $expected = $Matches[1]
-        $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-        if ($actual -ne $expected) { throw "$($asset.name) does not match its published SHA-256 digest" }
-    }
+    if ($asset.digest -notmatch '^sha256:([0-9a-fA-F]{64})$') { throw "$($asset.name) has no published SHA-256 digest" }
+    $expected = $Matches[1]
+    $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    if ($actual -ne $expected) { throw "$($asset.name) does not match its published SHA-256 digest" }
     tar -xf $archive -C $dest
     if ($LASTEXITCODE -ne 0) { throw "Could not extract $($asset.name) (tar exit code $LASTEXITCODE)" }
 } finally {
