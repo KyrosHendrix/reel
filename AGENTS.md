@@ -1,7 +1,7 @@
 - Reel is a Windows-only media player: a Yew WebAssembly interface in a transparent Tauri 2 webview over an external mpv process driven through a named pipe.
 - Four separate Cargo projects with no workspace (pass `--manifest-path` from the repository root): `crates/reel-model` (shared types, no dependency on `src-tauri` or `ui`), `src-tauri` (`reel`), `ui` (`reel-ui`), and `crates/reel-verify` (standalone native tools). Keep `src-tauri` and `ui` independent of each other.
 - `main` is the only long-lived branch; merge short-lived branches straight into `main` and delete them (no `dev` branch).
-- Pushes to `main` trigger the Release Reel workflow (checks below run locally only). Keep the workflow identity stable, never lower the source version, and keep `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and the `reel` entry in `src-tauri/Cargo.lock` in sync.
+- The Release Reel workflow runs only on manual `workflow_dispatch` from `main` (checks below run locally only). Keep the workflow identity stable, never lower the source version, and keep `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and the `reel` entry in `src-tauri/Cargo.lock` in sync.
 - `README.md` owns build, run, and user data instructions; `docs/rust-player.md` owns the interface contract and playback ownership; `GLOSSARY.md` owns domain terms; `docs/adr/` owns architecture decisions. Read the relevant ADRs before changing the interface stack, playback ownership, or intro sources, and do not reverse a recorded decision silently.
 - Use `GLOSSARY.md` terms in new names, tests, UI text, and docs, and update it when domain terms change. Do not rename legacy identifiers (such as mpv's `playlist` for the Queue) unless asked.
 - `docs/records/` (past logs; do not rewrite) and `docs/spec/` (planned work, not current behavior) are ignored by Git and exist only locally. Do not link to either from tracked files.
@@ -43,6 +43,7 @@
 - `player-progress` redraws only `SeekRow`. Make `App::progress` return `true` if another part of `App` starts depending on playback position.
 - Read layout sizes in `ResizeObserver` callbacks rather than `rendered` to avoid forcing layout before first paint.
 - `crates/reel-verify/src/bin/verify-subtitles/` and `scripts/check-cinema.js` (kept in JavaScript because it runs inside the page) match elements by ID, class, label, and text. Update them when changing that markup.
+- For every UI or UX PR (except reverts), include before-and-after screenshots captured from real isolated Reel runs (temporary `REEL_CONFIG_DIR` and `WEBVIEW2_USER_DATA_FOLDER`, `ao=null`) in a clean `| Before | After |` or `| | Before | After |` table with bare images in cells (no `<br>` text dumps inside image cells), plus a short recording when motion or timing matters; upload PR-only assets to GitHub or the `docs/pr-screenshots` branch and never commit them to the PR branch.
 
 ## Checks
 

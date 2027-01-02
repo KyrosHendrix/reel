@@ -1,18 +1,18 @@
 name: Release Reel
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
   group: reel-main-release
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: windows-2025
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh

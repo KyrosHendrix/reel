@@ -44,7 +44,7 @@ Run `Reel_<version>_x64-setup.exe` from the [latest release](https://github.com/
 
 Release builds check GitHub on launch and hourly until an update downloads. Reel verifies the signed installer and version, then installs silently after playback shuts down when the last Reel window closes. Open Reel again to use the new version. Offline checks do not block playback. Debug builds and `--quiet` skip updates.
 
-Each push to `main` starts a Windows release build. A newer push supersedes an unfinished build. The workflow adds its run number to the source patch version and publishes the installer and `latest.json`. Keep the signing key backed up privately and in the Actions secret `TAURI_SIGNING_PRIVATE_KEY`. Changing the public key without a transition release strands existing installations.
+Run the **Release Reel** workflow manually (`workflow_dispatch`, from `main`) to start a Windows release build. The workflow adds its run number to the source patch version and publishes the installer and `latest.json`. Keep the signing key backed up privately and in the Actions secret `TAURI_SIGNING_PRIVATE_KEY`. Changing the public key without a transition release strands existing installations.
 
 ## Tips
 
