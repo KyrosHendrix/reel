@@ -1246,6 +1246,45 @@ fn protected_queue_waits_for_the_replacement_to_load() {
 }
 
 #[test]
+fn a_file_opened_at_startup_replaces_the_saved_queue_only_after_it_loads() {
+    for loaded in [false, true] {
+        let initial = player();
+        let queue_path = initial.preferences_path.with_file_name("queue.json");
+        let saved = json!({"paths": [queue_path.with_file_name("offline.mkv")], "active": 0});
+        write_json(&queue_path, &saved).unwrap();
+        let opened = queue_path.with_file_name("opened.mkv");
+        let opened = opened.to_str().unwrap();
+        let mut entry = queue(0, 1)[0].clone();
+        entry.filename = opened.into();
+        let mut transport = RecordingMpv::default();
+        transport
+            .properties
+            .insert("playlist".into(), json!([entry]));
+        let mut p = Player::new(transport, initial.preferences_path);
+        p.initialize(vec![opened.into()]).unwrap();
+        p.event(json!({"event":"property-change","name":"playlist","data":[entry]}))
+            .unwrap();
+        p.event(json!({"event":"start-file","playlist_entry_id":entry.id}))
+            .unwrap();
+        p.event(if loaded {
+            json!({"event":"file-loaded"})
+        } else {
+            json!({"event":"end-file","reason":"error","playlist_entry_id":entry.id})
+        })
+        .unwrap();
+        p.save().unwrap();
+        let kept: Value = serde_json::from_slice(&std::fs::read(&queue_path).unwrap()).unwrap();
+        let expected = if loaded {
+            json!({"paths": [opened], "active": 0})
+        } else {
+            saved
+        };
+        assert_eq!(kept, expected, "loaded: {loaded}");
+        std::fs::remove_dir_all(queue_path.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
 fn a_second_replacement_must_load_before_it_can_replace_the_saved_queue() {
     let initial = player();
     let queue_path = initial.preferences_path.with_file_name("queue.json");

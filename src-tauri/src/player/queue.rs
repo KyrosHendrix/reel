@@ -104,6 +104,12 @@ impl QueueStore {
         self.save_state = QueueSaveState::Dirty;
     }
 
+    pub(super) fn protect_saved(&mut self) {
+        if !self.current.paths.is_empty() {
+            self.save_state = QueueSaveState::PreserveOfflinePaths;
+        }
+    }
+
     pub(super) fn begin_replacement(&mut self) {
         self.save_state = match self.save_state {
             QueueSaveState::PreserveOfflinePaths

@@ -236,6 +236,7 @@ impl<T: Transport> Player<T> {
         if files.is_empty() {
             self.restore_queue()?;
         } else {
+            self.queue.protect_saved();
             self.dispatch(Action::OpenPaths {
                 paths: files,
                 append: false,
